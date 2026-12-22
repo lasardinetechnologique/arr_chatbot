@@ -601,3 +601,17 @@ async def test_rebuild_after_restart():
 
     assert await bot._rebuild(Thread(), SimpleNamespace(id=9)) == [
         {"role": "assistant", "content": "part 1\npart 2"}, {"role": "user", "content": "[Alex] next"}]
+
+
+async def test_startup_wiring(monkeypatch, tmp_path):
+    """The bot is assembled from the configuration as in production, up to the connection to Discord."""
+    from arr_chatbot import main
+
+    started = []
+
+    async def start(bot, token):
+        started.append((token, bot._agent._autonomous, "A cook." in bot._agent._persona))
+
+    monkeypatch.setattr(ChatBot, "start", start)
+    await main.run(load_config({**ENV, "BOT_PERSONA": "A cook.", "DATA_DIR": str(tmp_path)}))
+    assert started == [(ENV["DISCORD_TOKEN"], {"arr_import_files"}, True)]
