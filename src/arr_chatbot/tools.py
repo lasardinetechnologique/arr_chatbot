@@ -19,6 +19,7 @@ from mcp.client.streamable_http import streamable_http_client
 
 RAW_API = "stack_raw_api"
 SUMMARY_PARAM = "user_summary"
+ADVICE_PARAM = "user_advice"
 MAX_RESULT_CHARS = 30_000
 REDACTED = "[redacted]"
 _SECRET_KEY = re.compile(r"api_?key|password|passkey|secret|token|cookie", re.IGNORECASE)
@@ -88,12 +89,22 @@ class ToolSpec:
             props = {k: v for k, v in schema.get("properties", {}).items() if k != "confirm"}
             props[SUMMARY_PARAM] = {
                 "type": "string",
-                "description": "One sentence shown on the confirmation prompt: exactly what will be done, "
-                               "in the user's language. Not needed for read-only calls.",
+                "description": "One short sentence shown on the confirmation prompt: exactly what will be done and to "
+                               "what (title and year, not IDs or file names). "
+                               "In the user's language. Not needed for read-only calls.",
+            }
+            props[ADVICE_PARAM] = {
+                "type": "string",
+                "description": "Shown below it, two to four short plain sentences, in this order. 1. Only if this fixes a "
+                               "problem: why it is stuck, as reported by the services, put in everyday words; if you do not "
+                               "know the exact reason, say so, never make one up. 2. What this changes in "
+                               "practice: what is gained, replaced or lost for good. 3. Your honest opinion and its "
+                               "reason, based on what you checked: recommended, to be avoided, or doubtful. No jargon, no IDs. "
+                               "In the user's language. Not needed for read-only calls.",
             }
             schema = {**schema, "properties": props}
-            if "required" in schema:
-                schema["required"] = [r for r in schema["required"] if r != "confirm"]
+            required = [r for r in schema.get("required", []) if r != "confirm"]
+            schema["required"] = required if self.name == RAW_API else [*required, SUMMARY_PARAM, ADVICE_PARAM]
             description += _GUARD_NOTE
         return {"type": "function",
                 "function": {"name": self.name, "description": description, "parameters": schema}}

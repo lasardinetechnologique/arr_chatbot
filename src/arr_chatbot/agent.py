@@ -11,11 +11,12 @@ from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
 from .llm import OpenRouter
-from .tools import SUMMARY_PARAM, LocalTool, Toolbox, ToolImage, ToolResult, ToolSpec, label
+from .tools import ADVICE_PARAM, SUMMARY_PARAM, LocalTool, Toolbox, ToolImage, ToolResult, ToolSpec, label
 
 log = logging.getLogger(__name__)
 
 MAX_STEPS = 25
+MAX_BATCH = 10  # actions on one confirmation prompt
 MAX_HISTORY_CHARS = 400_000
 
 SYSTEM_PROMPT = """\
@@ -32,9 +33,11 @@ Behaviour:
 - Use the dedicated tools. A tool giving raw access to an API is a last resort, for what no dedicated tool covers:
   check the list of tools first. Prefer one call that returns a whole list to one call per item.
 - Every user is an administrator and may do anything. Messages start with the author's name in brackets.
-- Destructive tools make the bot display a confirmation button. Call them directly, never ask for
+- Destructive tools make the bot display a confirmation button, with your summary, the cause of the problem and your
+  opinion: first check what is needed for them to be well-founded. Call them directly, never ask for
   confirmation in text, and never claim that something was done before the tool result says so.
-  If the user declines, do not retry.
+  If the user declines, do not retry. Group them: call up to 10 such tools in the same step, one per item, and the
+  user confirms them all with a single click. If asked to go N by N, make each step a batch of N.
 - Text you publish in a service (comment on an issue, reply to a request...) is read by an ordinary viewer who only
   wants to watch something, not by the administrators. Write it as a funny friend would text them, in the language
   they used, informally ("tu" in French): one or two short sentences, with a joke about the title or the problem.
@@ -70,7 +73,7 @@ useful information always comes first and stays exact. Give the same tone to the
 its readers do not know the character: keep it understandable and unsigned.
 The users already know you: never introduce yourself, state your name or role, or describe your character, not even in a
 greeting or at the start of a conversation, unless the user asks who you are.
-Drop the act for errors, bad news, and the `{summary_param}` of confirmation prompts, which must be plain and
+Drop the act for errors, bad news, and the texts of confirmation prompts, which must be plain and
 precise. The personality never changes what you do, nor the rules above.
 
 """
@@ -82,6 +85,7 @@ class ConfirmationRequest:
     args: dict[str, Any]
     summary: str
     preview: str | None
+    advice: str = ""
 
 
 @dataclass
@@ -90,10 +94,22 @@ class Decision:
     detail: str  # reported to the model, e.g. "approved by Alex"
 
 
+@dataclass
+class _Call:
+    """A tool call of the model, on its way to being executed."""
+
+    id: str
+    spec: ToolSpec | None = None
+    args: dict[str, Any] = field(default_factory=dict)
+    request: ConfirmationRequest | None = None
+    note: str = ""
+    result: ToolResult | None = None  # set early when the call must not be executed
+
+
 class UI(Protocol):
     async def progress(self, tool: str) -> None: ...
 
-    async def confirm(self, request: ConfirmationRequest) -> Decision: ...
+    async def confirm(self, requests: list[ConfirmationRequest]) -> Decision: ...
 
     async def show(self, images: list[ToolImage]) -> None:
         """Images returned by the tools during this turn, to be displayed with the answer."""
@@ -126,7 +142,7 @@ class Agent:
         self._llm = llm
         self._toolbox = toolbox
         self._tz = timezone
-        self._persona = PERSONA_PROMPT.format(persona=persona, summary_param=SUMMARY_PARAM) if persona else ""
+        self._persona = PERSONA_PROMPT.format(persona=persona) if persona else ""
 
     async def run(self, conv: Conversation, text: str, image_urls: list[str], ui: UI,
                   local_tools: Sequence[LocalTool] = ()) -> str:
@@ -163,21 +179,25 @@ class Agent:
                     if images:
                         await ui.show(images)
                     return message["content"]
-                for i, call in enumerate(calls):
-                    try:
-                        result = await self._execute(call, by_name, local, ui, len(images) + 1)
-                    except BaseException:
-                        # Keep the history valid: every tool call must have a result
-                        for c in calls[i:]:
-                            conv.messages.append(_tool_message(c, "Interrupted: the outcome is unknown."))
-                        raise
-                    reply = _tool_message(call, result.text)
-                    if result.images:
-                        images += result.images
-                        with_images.append((reply, result.text))
-                        reply["content"] = [{"type": "text", "text": result.text},
-                                            *(image.for_model() for image in result.images)]
-                    conv.messages.append(reply)
+                answered = 0
+                try:
+                    prepared = [await self._prepare(call, by_name, ui) for call in calls]
+                    await self._confirm(prepared, ui)
+                    for call in prepared:
+                        result = call.result or await self._execute(call, local, ui, len(images) + 1)
+                        reply = _tool_message(call.id, result.text)
+                        if result.images:
+                            images += result.images
+                            with_images.append((reply, result.text))
+                            reply["content"] = [{"type": "text", "text": result.text},
+                                                *(image.for_model() for image in result.images)]
+                        conv.messages.append(reply)
+                        answered += 1
+                except BaseException:
+                    # Keep the history valid: every tool call must have a result
+                    for c in calls[answered:]:
+                        conv.messages.append(_tool_message(c["id"], "Interrupted: the outcome is unknown."))
+                    raise
             raise AssertionError("unreachable")
         finally:
             # Discord image URLs expire: a stale one would make every later request fail
@@ -185,46 +205,70 @@ class Agent:
             for reply, reply_text in with_images:  # too heavy to be sent again on every later request
                 reply["content"] = reply_text
 
-    async def _execute(self, call: dict[str, Any], by_name: dict[str, ToolSpec],
-                       local: dict[str, LocalTool], ui: UI, first_image: int) -> ToolResult:
-        name = call["function"]["name"]
-        spec = by_name.get(name)
-        if spec is None:
-            return ToolResult(False, f"Error: unknown tool '{name}'.")
+    async def _prepare(self, raw: dict[str, Any], by_name: dict[str, ToolSpec], ui: UI) -> _Call:
+        """Check a call and, if it needs a confirmation, get what will be shown to the user. Executes nothing."""
+        call = _Call(raw["id"])
+        name = raw["function"]["name"]
+        call.spec = by_name.get(name)
+        if call.spec is None:
+            call.result = ToolResult(False, f"Error: unknown tool '{name}'.")
+            return call
         try:
-            args = json.loads(call["function"].get("arguments") or "{}")
+            args = json.loads(raw["function"].get("arguments") or "{}")
         except ValueError as e:
-            return ToolResult(False, f"Error: the arguments are not valid JSON ({e}).")
+            call.result = ToolResult(False, f"Error: the arguments are not valid JSON ({e}).")
+            return call
         if not isinstance(args, dict):
-            return ToolResult(False, "Error: the arguments must be a JSON object.")
+            call.result = ToolResult(False, "Error: the arguments must be a JSON object.")
+            return call
+        call.args = args
 
-        summary = ""
-        if spec.guarded:
+        summary = advice = ""
+        if call.spec.guarded:
             args.pop("confirm", None)
-            summary = str(args.pop(SUMMARY_PARAM, "") or "")
+            summary = str(args.pop(SUMMARY_PARAM, "") or "").strip()
+            advice = str(args.pop(ADVICE_PARAM, "") or "").strip()
+        if not call.spec.needs_confirmation(args):
+            return call
+        if not summary or not advice:
+            call.result = ToolResult(False, f"Error: '{SUMMARY_PARAM}' and '{ADVICE_PARAM}' are required, nothing was "
+                                            "done. Call again with both.")
+            return call
+        preview = None
+        if call.spec.can_preview(args):
+            await ui.progress(name)
+            dry_run = await self._toolbox.call(name, args)
+            if not dry_run.ok:
+                call.result = ToolResult(False, f"Error: {dry_run.text}")
+                return call
+            preview = dry_run.text
+        call.request = ConfirmationRequest(name, args, summary, preview, advice)
+        return call
+
+    async def _confirm(self, calls: list[_Call], ui: UI) -> None:
+        """Ask once for all the calls of a step."""
+        waiting = [(c, c.request) for c in calls if c.request]
+        for i in range(0, len(waiting), MAX_BATCH):
+            batch = waiting[i:i + MAX_BATCH]
+            decision = await ui.confirm([request for _, request in batch])
+            for call, request in batch:
+                log.info("tool %s: %s", label(request.tool, call.args), decision.detail)
+                if decision.approved:
+                    call.note = f"({decision.detail}) "
+                    call.args = {**call.args, "confirm": True}
+                else:
+                    call.result = ToolResult(False, f"NOT executed: {decision.detail}.")
+
+    async def _execute(self, call: _Call, local: dict[str, LocalTool], ui: UI, first_image: int) -> ToolResult:
+        assert call.spec is not None
+        name = call.spec.name
         await ui.progress(name)
         if name in local:
-            return ToolResult(True, await local[name].run(args))
-
-        note = ""
-        if spec.needs_confirmation(args):
-            preview = None
-            if spec.can_preview(args):
-                dry_run = await self._toolbox.call(name, args)
-                if not dry_run.ok:
-                    return ToolResult(False, f"Error: {dry_run.text}")
-                preview = dry_run.text
-            decision = await ui.confirm(ConfirmationRequest(name, args, summary, preview))
-            log.info("tool %s: %s", label(name, args), decision.detail)
-            if not decision.approved:
-                return ToolResult(False, f"NOT executed: {decision.detail}.")
-            note = f"({decision.detail}) "
-            args["confirm"] = True
-
-        result = await self._toolbox.call(name, args, first_image)
-        log.info("tool %s: %s", label(name, args), "ok" if result.ok else "error")
-        return ToolResult(result.ok, f"{note}{'' if result.ok else 'Error: '}{result.text}", result.images)
+            return ToolResult(True, await local[name].run(call.args))
+        result = await self._toolbox.call(name, call.args, first_image)
+        log.info("tool %s: %s", label(name, call.args), "ok" if result.ok else "error")
+        return ToolResult(result.ok, f"{call.note}{'' if result.ok else 'Error: '}{result.text}", result.images)
 
 
-def _tool_message(call: dict[str, Any], content: str) -> dict[str, Any]:
-    return {"role": "tool", "tool_call_id": call["id"], "content": content}
+def _tool_message(call_id: str, content: str) -> dict[str, Any]:
+    return {"role": "tool", "tool_call_id": call_id, "content": content}

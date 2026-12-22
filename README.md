@@ -16,7 +16,9 @@ Discord channel <-> arr_chatbot --> OpenRouter (Mistral 5 Nano, high reasoning e
 - Each message in the channel opens a **thread**, and each thread is a separate conversation. Continue in the thread.
 - It answers **in the language you write in**.
 - You can give it a personality with `BOT_PERSONA`. It only changes the tone, never what the bot does.
-- Destructive actions show what will be done, with ✅ / ❌ buttons. Anyone in the channel can answer.
+- Before a destructive action, the bot explains in plain words what is wrong, what the action changes and what it thinks of it, with ✅ / ❌ buttons, and 🔍
+  for the full details. Several actions of the same kind
+  are confirmed together. Anyone in the channel can answer.
   After 10 minutes, or if you write a new message instead, the action is cancelled.
 - **It follows up by itself.** When something takes time (a download...), it checks again silently, after 5 minutes then less and
   less often up to once an hour, for 7 days at most. Once it is done, it finishes the job and reports in the thread. Ask "what are you

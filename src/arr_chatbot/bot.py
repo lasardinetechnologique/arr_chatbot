@@ -6,6 +6,7 @@ import asyncio
 import io
 import json
 import logging
+import re
 import time
 from collections import OrderedDict
 from pathlib import Path
@@ -72,33 +73,76 @@ def describe(message: discord.Message) -> tuple[str, list[str]]:
     return "\n".join(lines), images
 
 
-def confirmation_view(request: ConfirmationRequest) -> tuple[discord.Embed, str | None]:
-    """The embed describing the action, and the full text when it had to be shortened."""
-    def shorten(text: str) -> str:
-        text = text.replace("```", "'''")
-        return text if len(text) <= 1500 else f"{text[:1500]}…"
+def _facts(data: Any, key: str = "") -> list[tuple[str, str]]:
+    """Flatten JSON into readable (name, value) pairs, leaving out empty values and hashes."""
+    if isinstance(data, dict):
+        return [fact for k, v in data.items() for fact in _facts(v, str(k))]
+    if isinstance(data, list):
+        if any(isinstance(v, (dict, list)) for v in data):
+            return [fact for v in data for fact in _facts(v, key)]
+        values = [text for v in data for _, text in _facts(v, key)]
+        return [(key, ", ".join(values))] if values else []
+    if data is None or data == "":
+        return []
+    if isinstance(data, bool):
+        return [(key, "✓" if data else "✗")]
+    if isinstance(data, (int, float)) and "size" in key.lower() and data >= 1e6:
+        return [(key, f"{data / 1e9:.1f} GB")]
+    text = " ".join(str(data).split())
+    if re.fullmatch(r"[0-9a-fA-F]{32,}", text):
+        return []
+    if text.startswith("/") and "." in text.rsplit("/", 1)[1]:
+        text = text.rsplit("/", 1)[1]  # a file: its name is enough
+    return [(key, text)]
 
-    args = json.dumps(request.args, ensure_ascii=False, indent=2)
-    preview = request.preview or ""
+
+def _line(facts: list[tuple[str, str]], limit: int) -> str:
+    line = " · ".join(f"{k.replace('_', ' ')}: {discord.utils.escape_markdown(v)}" for k, v in dict.fromkeys(facts))
+    return line if len(line) <= limit else f"{line[:limit - 1]}…"
+
+
+def _details(request: ConfirmationRequest) -> Any:
     try:
-        parsed = json.loads(preview)
-        preview = json.dumps(parsed.get("details", parsed), ensure_ascii=False, indent=2)
-    except (ValueError, AttributeError):
-        pass
-    blocks = [f"**{discord.utils.escape_markdown(request.summary[:500])}**"] if request.summary else []
-    blocks += [f"`{request.tool}`", f"```json\n{shorten(args)}\n```"]
-    if preview:
-        blocks.append(f"```json\n{shorten(preview)}\n```")
-    full = f"{args}\n\n{preview}" if len(args) > 1500 or len(preview) > 1500 else None
-    return discord.Embed(description="\n".join(blocks), colour=discord.Colour.orange()), full
+        preview = json.loads(request.preview or "null")
+    except ValueError:
+        return request.preview
+    return preview.get("details", preview) if isinstance(preview, dict) else preview
+
+
+# Facts of the server's own preview worth showing: they reveal a description that does not match the real target
+_KEY_FACTS = re.compile(r"title|name|replace|problem|service|refused|reject", re.IGNORECASE)
+
+
+def confirmation_embed(requests: list[ConfirmationRequest]) -> discord.Embed:
+    """The model's own words, then one line of facts that do not come from it."""
+    def plain(text: str, limit: int) -> str:
+        text = discord.utils.escape_markdown(" ".join(text.split()))
+        return text if len(text) <= limit else f"{text[:limit - 1]}…"
+
+    room = 3900 // len(requests)
+    blocks = []
+    for i, request in enumerate(requests, 1):
+        number = f"{i}. " if len(requests) > 1 else ""
+        args = _facts(request.args)
+        facts = args + [f for f in _facts(_details(request)) if f not in args and _KEY_FACTS.search(f[0])]
+        lines = [f"**{number}{plain(request.summary, room // 4)}**", plain(request.advice, min(room // 3, 700)),
+                 " · ".join(x for x in (f"↳ `{request.tool}`", _line(facts, min(room // 4, 350))) if x)]
+        blocks.append("\n".join(line for line in lines if line))
+    return discord.Embed(description="\n\n".join(blocks), colour=discord.Colour.orange())
+
+
+def confirmation_json(requests: list[ConfirmationRequest]) -> str:
+    return json.dumps([{"tool": r.tool, "parameters": r.args, "preview": _details(r)} for r in requests],
+                      ensure_ascii=False, indent=2)
 
 
 class ConfirmView(discord.ui.View):
-    """✅ / ❌ buttons. Everyone in the channel is an administrator, so anyone may answer."""
+    """✅ / ❌ buttons, and 🔍 for the full details. Everyone in the channel is an administrator, so anyone may answer."""
 
-    def __init__(self, embed: discord.Embed) -> None:
+    def __init__(self, requests: list[ConfirmationRequest]) -> None:
         super().__init__(timeout=None)  # the timeout is handled by wait_decision
-        self.embed = embed
+        self.requests = requests
+        self.embed = confirmation_embed(requests)
         self._decision: asyncio.Future[Decision] = asyncio.get_running_loop().create_future()
 
     def resolve(self, decision: Decision) -> bool:
@@ -116,7 +160,9 @@ class ConfirmView(discord.ui.View):
             return self._decision.result()
 
     def closed_embed(self, decision: Decision, who: str = "") -> discord.Embed:
-        embed = self.embed.copy()
+        """Once answered, only the summaries are worth keeping in the thread."""
+        embed = discord.Embed(description="\n".join(
+            block.split("\n")[0].strip("*") for block in (self.embed.description or "").split("\n\n")))
         embed.colour = discord.Colour.green() if decision.approved else discord.Colour.dark_grey()
         embed.set_footer(text=f"{'✅' if decision.approved else '❌'} {who}".strip())
         return embed
@@ -137,6 +183,11 @@ class ConfirmView(discord.ui.View):
     async def decline(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
         await self._answer(interaction, False)
 
+    @discord.ui.button(emoji="🔍", style=discord.ButtonStyle.secondary)
+    async def details(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
+        file = discord.File(io.BytesIO(confirmation_json(self.requests).encode()), filename="details.json")
+        await interaction.response.send_message(file=file, ephemeral=True)
+
 
 class Session:
     """State of one thread."""
@@ -156,6 +207,18 @@ class ThreadUI:
         self._session = session
         self._status: discord.Message | None = None
         self.images: list[ToolImage] = []
+        self._typing: Any = None
+
+    async def start_typing(self) -> None:
+        self._typing = self._thread.typing()
+        await self._typing.__aenter__()
+
+    async def stop_typing(self) -> bool:
+        if self._typing is None:
+            return False
+        typing, self._typing = self._typing, None
+        await typing.__aexit__(None, None, None)
+        return True
 
     async def show(self, images: list[ToolImage]) -> None:
         self.images = images[-MAX_FILES:]
@@ -178,17 +241,14 @@ class ThreadUI:
             except discord.HTTPException as e:
                 log.warning("cannot delete the status message: %s", e)
 
-    async def confirm(self, request: ConfirmationRequest) -> Decision:
+    async def confirm(self, requests: list[ConfirmationRequest]) -> Decision:
         await self.clear()
-        embed, full = confirmation_view(request)
-        view = ConfirmView(embed)
-        extra: dict[str, Any] = {}
-        if full:
-            extra["file"] = discord.File(io.BytesIO(full.encode()), filename="action.json")
+        was_typing = await self.stop_typing()  # it is the user's turn
+        view = ConfirmView(requests)
         # Registered before sending: a message posted meanwhile must cancel the prompt
         self._session.pending = view
         try:
-            prompt = await self._thread.send(embed=embed, view=view, **extra)
+            prompt = await self._thread.send(embed=view.embed, view=view)
             decision = await view.wait_decision()
         finally:
             self._session.pending = None
@@ -197,6 +257,8 @@ class ThreadUI:
                 await prompt.edit(embed=view.closed_embed(decision), view=None)
             except discord.HTTPException as e:
                 log.warning("cannot close the confirmation prompt: %s", e)
+        if was_typing:
+            await self.start_typing()
         return decision
 
 
@@ -341,18 +403,19 @@ class ChatBot(discord.Client):
     async def _answer(self, message: discord.Message, thread: discord.Thread, session: Session) -> None:
         ui = ThreadUI(thread, session)
         try:
-            async with thread.typing():
-                if session.conversation is None:
-                    session.conversation = Conversation(await self._rebuild(thread, message))
-                text, images = describe(message)
-                answer = await self._agent.run(session.conversation, text, images, ui,
-                                               self._follow_ups.tools(thread.id))
+            await ui.start_typing()
+            if session.conversation is None:
+                session.conversation = Conversation(await self._rebuild(thread, message))
+            text, images = describe(message)
+            answer = await self._agent.run(session.conversation, text, images, ui, self._follow_ups.tools(thread.id))
         except (LLMError, ToolsUnavailable) as e:
             log.error("%s", e)
             answer = f"{WARNING} {e}"
         except Exception:
             log.exception("unexpected error")
             answer = f"{WARNING} Unexpected error, see the bot's logs."
+        finally:
+            await ui.stop_typing()
         await self._post(thread, answer, ui)
 
     async def _post(self, thread: discord.Thread, answer: str, ui: ThreadUI) -> None:

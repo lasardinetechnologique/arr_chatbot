@@ -14,8 +14,8 @@ import pytest
 from mcp.client.client import Client
 from mcp.server.mcpserver import Image, MCPServer
 
-from arr_chatbot.agent import Agent, Conversation, Decision, trim
-from arr_chatbot.bot import ChatBot, ConfirmView, Session, confirmation_view, split_message
+from arr_chatbot.agent import Agent, ConfirmationRequest, Conversation, Decision, trim
+from arr_chatbot.bot import ChatBot, ConfirmView, Session, confirmation_embed, confirmation_json, split_message
 from arr_chatbot.config import ConfigError, load_config
 from arr_chatbot.followups import LIFETIME, MAX_DELAY, FollowUps
 from arr_chatbot.llm import LLMError, OpenRouter
@@ -80,6 +80,7 @@ class FakeUI:
     def __init__(self, approve: bool = True) -> None:
         self.approve = approve
         self.requests: list = []
+        self.batches: list[int] = []
         self.steps: list[str] = []
         self.images: list = []
 
@@ -89,8 +90,9 @@ class FakeUI:
     async def progress(self, tool: str) -> None:
         self.steps.append(tool)
 
-    async def confirm(self, request: Any) -> Decision:
-        self.requests.append(request)
+    async def confirm(self, requests: list) -> Decision:
+        self.batches.append(len(requests))
+        self.requests += requests
         return Decision(self.approve, "approved by Alex" if self.approve else "declined by Alex")
 
 
@@ -166,12 +168,12 @@ async def test_model_never_sees_confirm():
 async def test_destructive_tool_needs_a_human(approve):
     stack, ui = Stack(), FakeUI(approve)
     # The model tries to confirm by itself
-    llm = FakeLLM(calls(call("radarr_delete_movie", {"movie_id": 7, "confirm": True, "user_summary": "Supprimer Dune"})),
+    llm = FakeLLM(calls(call("radarr_delete_movie", {"movie_id": 7, "confirm": True, "user_summary": "Supprimer Dune", "user_advice": "a"})),
                   say("fini"))
     conv = Conversation()
     await make_agent(llm, stack).run(conv, "supprime Dune", [], ui)
     [request] = ui.requests
-    assert request.args == {"movie_id": 7} | ({"confirm": True} if approve else {})  # added after approval only
+    assert request.args == {"movie_id": 7}
     assert request.summary == "Supprimer Dune" and "Dune" in request.preview
     assert stack.executed == ([("delete", 7)] if approve else [])
     assert ("NOT executed" in conv.messages[2]["content"]) is not approve
@@ -180,7 +182,8 @@ async def test_destructive_tool_needs_a_human(approve):
 @pytest.mark.parametrize("method,asks", [("GET", False), ("POST", True), ("PUT", True), ("DELETE", True), ("get", True)])
 async def test_raw_api_writes_need_a_human(method, asks):
     stack, ui = Stack(), FakeUI(approve=False)
-    llm = FakeLLM(calls(call("stack_raw_api", {"instance": "radarr", "method": method, "path": "/x"})), say("ok"))
+    llm = FakeLLM(calls(call("stack_raw_api", {"instance": "radarr", "method": method, "path": "/x",
+                                              "user_summary": "s", "user_advice": "a"})), say("ok"))
     await make_agent(llm, stack).run(Conversation(), "go", [], ui)
     assert bool(ui.requests) is asks
     assert bool(stack.executed) is not asks
@@ -216,11 +219,11 @@ async def test_history_survives_a_model_failure():
 
 async def test_history_stays_valid_when_interrupted():
     class BrokenUI(FakeUI):
-        async def confirm(self, request):
+        async def confirm(self, requests):
             raise RuntimeError("discord down")
 
     conv = Conversation()
-    llm = FakeLLM(calls(call("radarr_delete_movie", {"movie_id": 1}), call("radarr_lookup", {"term": "x"}, "c2")))
+    llm = FakeLLM(calls(call("radarr_delete_movie", {"movie_id": 1, "user_summary": "s", "user_advice": "a"}), call("radarr_lookup", {"term": "x"}, "c2")))
     with pytest.raises(RuntimeError):
         await make_agent(llm, Stack()).run(conv, "go", [], BrokenUI())
     assert [m.get("tool_call_id") for m in conv.messages[2:]] == ["c1", "c2"]
@@ -301,6 +304,10 @@ async def test_llm_retries_transient_errors_only():
     ok = completion(content="hi")
     embedded = httpx.Response(200, json={"error": {"code": 502, "message": "bad gateway"}})
     assert (await router(httpx.Response(429), embedded, ok).complete([], []))["content"] == "hi"
+    outage = httpx.Response(404, json={"error": {"code": 404, "message": "Provider returned error",
+                                                 "metadata": {"provider_name": "Mistral"}}})
+    with pytest.raises(LLMError, match="Mistral is currently unavailable"):
+        await router(outage, outage, outage).complete([], [])
     with pytest.raises(LLMError, match="no credits"):
         await router(httpx.Response(402, json={"error": {"code": 402, "message": "no credits"}}), ok).complete([], [])
 
@@ -329,25 +336,61 @@ def fake_interaction() -> Any:
                            response=SimpleNamespace(edit_message=edit_message, defer=defer))
 
 
+REQUEST = ConfirmationRequest("t", {}, "Delete Dune", None)
+
+
 async def test_confirm_view():
-    view = ConfirmView(discord.Embed())
+    view = ConfirmView([REQUEST])
     waiter = asyncio.create_task(view.wait_decision())
     first, second = fake_interaction(), fake_interaction()
     await view.approve.callback(first)
     await view.decline.callback(second)  # too late
     assert (await waiter) == Decision(True, "approved by Alex")
-    assert first.edits[0]["view"] is None and not second.edits
+    assert first.edits[0]["view"] is None and first.edits[0]["embed"].description == "Delete Dune" and not second.edits
 
 
 async def test_confirm_view_timeout():
-    assert not (await ConfirmView(discord.Embed()).wait_decision(timeout=0.01)).approved
+    assert not (await ConfirmView([REQUEST]).wait_decision(timeout=0.01)).approved
 
 
-def test_confirmation_embed_fits_discord_limits():
-    request = SimpleNamespace(tool="t", args={"ids": list(range(2000))}, summary="s" * 900,
-                              preview=json.dumps({"details": "```" + "p" * 9000}))
-    embed, full = confirmation_view(request)
-    assert len(embed.description) <= 4096 and "1999" in full
+def test_confirmation_embed_is_readable():
+    request = ConfirmationRequest("arr_import_files", {
+        "instance": "radarr", "download_id": "4F23B12168786522357B7AF856F8386534055C63",
+        "paths": ["/downloads/movies/Cellule.211.2010.MULTI.mkv"], "mode": "copy"}, "Importer Cell 211 (2009)", json.dumps(
+        {"details": {"instance": "radarr", "files": [{"size": 5789992781, "languages": ["French", "Spanish"], "problem": None, "refused_because": ["Not an upgrade"],
+         "recognised_as": {"movie_id": 4051, "title": "Cell 211 (2009)", "replaces_existing_file": False}}]}}),
+        "Le film manquait. Je te le conseille.")
+    assert confirmation_embed([request]).description.split("\n") == [
+        "**Importer Cell 211 (2009)**",
+        "Le film manquait. Je te le conseille.",
+        "↳ `arr_import_files` · instance: radarr · paths: Cellule.211.2010.MULTI.mkv · mode: copy"
+        " · refused because: Not an upgrade · title: Cell 211 (2009) · replaces existing file: ✗"]
+    assert "4F23B1" in confirmation_json([request])
+    batch = confirmation_embed([request, request]).description
+    assert "**1. Importer" in batch and "**2. Importer" in batch
+
+
+@pytest.mark.parametrize("count", [1, 10])
+def test_confirmation_embed_fits_discord_limits(count):
+    request = ConfirmationRequest("t" * 40, {"ids": list(range(2000))}, "s_" * 900, json.dumps({"details": {"title": "p*" * 9000}}), "a_" * 900)
+    assert len(confirmation_embed([request] * count).description) <= 4096
+    assert "1999" in confirmation_json([request])
+
+
+async def test_actions_of_a_step_are_confirmed_together():
+    stack, ui = Stack(), FakeUI()
+    llm = FakeLLM(calls(*(call("radarr_delete_movie", {"movie_id": i, "user_summary": f"film {i}", "user_advice": "a"}, f"c{i}") for i in range(12)),
+                        call("radarr_lookup", {"term": "x"}, "z")), say("ok"))
+    conv = Conversation()
+    await make_agent(llm, stack).run(conv, "go", [], ui)
+    assert ui.batches == [10, 2] and stack.executed == [("delete", i) for i in range(12)] + [("lookup", "x")]
+    assert [m["tool_call_id"] for m in conv.messages if m["role"] == "tool"] == [*(f"c{i}" for i in range(12)), "z"]
+
+
+async def test_summary_is_mandatory():
+    stack, ui, conv = Stack(), FakeUI(), Conversation()
+    await make_agent(FakeLLM(calls(call("radarr_delete_movie", {"movie_id": 1, "user_summary": "s"})), say("ok")), stack).run(conv, "go", [], ui)
+    assert not ui.requests and not stack.executed and "user_advice" in conv.messages[2]["content"]
 
 
 class FakeThread:
@@ -373,7 +416,7 @@ def fake_message(text: str, id: int = 1) -> Any:
 
 async def test_new_message_cancels_a_pending_confirmation():
     stack = Stack()
-    llm = FakeLLM(calls(call("radarr_delete_movie", {"movie_id": 7})), say("annulé"), say("salut"))
+    llm = FakeLLM(calls(call("radarr_delete_movie", {"movie_id": 7, "user_summary": "s", "user_advice": "a"})), say("annulé"), say("salut"))
     bot = ChatBot(make_agent(llm, stack), 42)
     thread = FakeThread()
     first = asyncio.create_task(bot._handle(fake_message("supprime"), thread))

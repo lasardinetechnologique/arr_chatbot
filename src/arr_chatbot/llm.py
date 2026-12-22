@@ -83,6 +83,9 @@ class OpenRouter:
         if r.status_code != 200 or error:
             error = error if isinstance(error, dict) else {}
             code = error.get("code") or r.status_code
+            provider = (error.get("metadata") or {}).get("provider_name")
+            if provider and code == 404:  # the model exists, but the provider's own API is failing
+                raise _Retryable(f"{provider} is currently unavailable (seen through OpenRouter), try again later")
             cls = _Retryable if code in RETRY_STATUS else LLMError
             raise cls(f"OpenRouter error {code}: {str(error.get('message') or 'no details')[:300]}")
         raw = choice.get("message")
