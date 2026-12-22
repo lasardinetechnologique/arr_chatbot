@@ -106,3 +106,7 @@ earlier tool results. A confirmation prompt left open by a restart no longer wor
 uv sync --extra dev
 uv run pytest        # offline tests (fake model, in-process MCP server)
 ```
+
+## License
+
+[MIT](LICENSE)
