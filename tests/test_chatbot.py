@@ -15,7 +15,7 @@ from mcp.client.client import Client
 from mcp.server.mcpserver import Image, MCPServer
 
 from arr_chatbot.agent import Agent, ConfirmationRequest, Conversation, Decision, trim
-from arr_chatbot.bot import ChatBot, ConfirmView, Session, confirmation_details, confirmation_embed, split_message, without_json
+from arr_chatbot.bot import ChatBot, _readable, ConfirmView, Session, confirmation_details, confirmation_embed, split_message, without_json
 from arr_chatbot.config import ConfigError, load_config
 from arr_chatbot.followups import LIFETIME, MAX_DELAY, FollowUps
 from arr_chatbot.llm import LLMError, OpenRouter
@@ -379,13 +379,32 @@ def test_confirmation_embed_fits_discord_limits(count):
 
 @pytest.mark.parametrize(("text", "expected"), [
     ('Voici :\n```json\n{"title": "Dune", "ok": true, "tags": ["a", "b"], "none": null}\n```\nFin',
-     "Voici :\n- **title**: Dune\n- **ok**: ✓\n- **tags**: a, b\n\nFin"),
+     "Voici :\n- **title**: Dune\n- **ok**: ✓\n- **tags**: a, b\nFin"),
     ('[{"title": "Dune", "file": {"size": 3}}, {"title": "Heat"}]',
      "- **title**: Dune\n- **file**:\n  - **size**: 3\n- **title**: Heat"),
-    ("```bash\n{ echo a; }\n```", None), ("[1] une note", None), ("[image 1] ici", None), ("{pas du json}", None),
+    ('Résultat : {"title": "Dune", "id": 3}.', "Résultat : title: Dune · id: 3."),
+    ('- {"title": "Dune"}\n- {"title": "Heat"}', "- title: Dune\n- title: Heat"),
+    ('> `{"a": 1}` ok', "> a: 1 ok"), ('```json\n{"a":1}\n{"b":2}\n```', "- **a**: 1\n- **b**: 2"),
+    ('```json\n{"title": "Dune", "x": [1,\n```', "title: Dune, x: 1"), ('```json\n{"a": 1', "a: 1"),
+    ('{"title": "Dune", "x": [\n\nFin', "title: Dune, x:\n\nFin"),
+    ("{'title': \"L'été\", 'ok': True}", "- **title**: L'été\n- **ok**: ✓"), ('["a", "b"]', "a, b"),
+    ('⚠️ OpenRouter error 400: {"message": "bad"}', "⚠️ OpenRouter error 400: message: bad"),
+    ("Dune [2021] {VFF} [lien](https://x/y)", None), ("```bash\ncurl -d '{\"a\": 1}' x\n```", None),
+    ("{ {1: {}} }", None), ("```bash\n{ echo a; }\n```", None), ("[1] une note", None), ("[image 1] ici", None), ("{pas du json}", None),
     ("```yaml\nimage: x\n```", None), ("Rien à signaler", None), ("", None)])
 def test_json_is_never_shown_raw(text, expected):
     assert without_json(text) == (text if expected is None else expected)
+
+
+def test_an_answer_is_never_empty():
+    assert _readable("```json\n{}\n```") == "-" and _readable(" ok ") == "ok"
+
+
+def test_confirmation_never_shows_json():
+    request = ConfirmationRequest("stack_raw_api", {"body": '{"monitored": true, "ids": [1]}'}, 'Modifier {"a": 1}',
+                                  'Dry run: {"x": 1}', 'Avis {"b": 2}')
+    for shown in (confirmation_embed([request]).description, confirmation_details([request])):
+        assert "monitored" in shown and not set('{}["') & set(shown)
 
 
 async def test_actions_of_a_step_are_confirmed_together():

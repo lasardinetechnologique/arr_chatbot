@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import io
 import json
@@ -75,10 +76,12 @@ def describe(message: discord.Message) -> tuple[str, list[str]]:
 
 def outline(data: Any, depth: int = 0) -> str:
     """JSON data as a readable nested list, with nothing left out except empty values."""
+    data = _parsed(data)
     pad = "  " * depth
     if isinstance(data, dict):
         lines = []
         for key, value in data.items():
+            value = _parsed(value)
             if value is None or value in ("", [], {}):
                 continue
             name = str(key).replace("_", " ")
@@ -96,42 +99,117 @@ def outline(data: Any, depth: int = 0) -> str:
     return discord.utils.escape_markdown(str(data))
 
 
-def without_json(text: str) -> str:
-    """Models sometimes copy a tool result as is: show it as a list instead."""
-    decoder = json.JSONDecoder()
-    text = re.sub(r"```\w*\s*(?=[{\[])(.*?)```", lambda m: m[1] if _is_json(m[1]) else m[0], text, flags=re.DOTALL)
-    out, position, fenced = "", 0, False
-    while position < len(text):
-        end = text.find("\n", position) + 1 or len(text)
-        line = text[position:end]
-        if line.lstrip().startswith("```"):
-            fenced = not fenced
-        if not fenced and line.lstrip().startswith(("{", "[")):
-            start = position + len(line) - len(line.lstrip())
-            try:
-                data, stop = decoder.raw_decode(text, start)
-            except ValueError:
-                data = stop = None
-            # "[1]" or "[image 1]" at the start of a sentence is not a data dump
-            if stop and (isinstance(data, dict) or any(isinstance(v, (dict, list)) for v in data)):
-                out += (outline(data) or "-") + ("\n" if stop < len(text) and text[stop] != "\n" else "")
-                position = stop
-                continue
-        out += line
-        position = end
-    return out
+_FENCE = re.compile(r"```([\w+-]*)[ \t]*\n?(.*?)(?:```|\Z)", re.DOTALL)
+_LOOKS_LIKE_DATA = re.compile(r"""[\[{][\s\[{]*(["'])[^"'\n]*\1\s*:""")
 
 
-def _is_json(text: str) -> bool:
+def _read_data(text: str, start: int = 0) -> tuple[Any, int]:
+    """The JSON (or Python) object or list starting there and its end, or (None, start)."""
     try:
-        json.loads(text)
-    except ValueError:
-        return False
-    return True
+        return json.JSONDecoder().raw_decode(text, start)
+    except (ValueError, RecursionError):
+        pass
+    depth, quote, i = 0, "", start
+    while i < len(text):
+        c = text[i]
+        if quote:
+            if c == "\\":
+                i += 1
+            elif c == quote:
+                quote = ""
+        elif c == '"' or (c == "'" and text[i - 1] in "[{(,: \n"):
+            quote = c
+        elif c in "[{":
+            depth += 1
+        elif c in "]}":
+            depth -= 1
+            if depth == 0:
+                break
+        i += 1
+    else:
+        return None, start
+    try:
+        return ast.literal_eval(text[start:i + 1]), i + 1
+    except (ValueError, TypeError, SyntaxError, RecursionError, MemoryError):
+        return None, start
+
+
+def _is_data(value: Any) -> bool:
+    """Not "[1]" nor "[image 1]", which are ordinary text."""
+    if isinstance(value, dict):
+        return bool(value) and all(isinstance(key, str) for key in value)
+    return (isinstance(value, list) and any(isinstance(v, (dict, list, str)) for v in value))
+
+
+def _parsed(value: Any) -> Any:
+    """A parameter can itself be a string of JSON."""
+    if isinstance(value, str) and value.lstrip().startswith(("{", "[")):
+        data, end = _read_data(value.strip())
+        if _is_data(data) and end == len(value.strip()):
+            return data
+    return value
+
+
+def _without_syntax(text: str) -> str:
+    """For data that cannot be parsed, for example because it is cut."""
+    lines = (re.sub(r"""[{}\[\]"]|,\s*$""", "", line).rstrip() for line in text.splitlines())
+    return "\n".join(line for line in lines if line.strip(" ,"))
+
+
+def _convert(text: str, whole: bool = False) -> str:
+    """Replace the data found in a text. whole: the text is supposed to be nothing but data."""
+    out, position = "", 0
+    for attempt, match in enumerate(re.finditer(r"[\[{]", text)):
+        if attempt > 500:  # not something a model writes: do not spend seconds on it
+            break
+        start = match.start()
+        if start < position:
+            continue
+        data, end = _read_data(text, start)
+        if not _is_data(data):
+            if not (whole or _LOOKS_LIKE_DATA.match(text, start)):
+                continue
+            end = len(text) if whole else (text.find("\n\n", start) + 1 or len(text) + 1) - 1
+            shown = _without_syntax(text[start:end])
+            out += text[position:start] + shown
+            position = end
+            continue
+        before, after = text[position:start], text[end:]
+        if before.endswith("`") and after.startswith("`"):
+            before, end = before[:-1], end + 1
+        line = (out + before).rsplit("\n", 1)[-1]
+        rest = text[end:].split("\n", 1)[0]
+        alone = not line.strip() and not rest.strip(" ,;")
+        shown = outline(data) if alone else _line(_facts(data), MESSAGE_LIMIT)
+        out += before + (shown or "-")
+        position = end
+    return out + text[position:]
+
+
+def without_json(text: str) -> str:
+    """Models sometimes copy a tool result as is: show it as plain text instead. Other code blocks are kept."""
+    out, position = "", 0
+    for match in _FENCE.finditer(text):
+        language, body = match[1].lower(), match[2]
+        data, end = _read_data(body.strip()) if body.lstrip().startswith(("{", "[")) else (None, 0)
+        is_json = language.startswith("json") or (_is_data(data) and end == len(body.strip()))
+        out += _convert(text[position:match.start()])
+        out += _convert(body, whole=True).rstrip() if is_json else match[0]
+        position = match.end()
+    return out + _convert(text[position:])
+
+
+def _readable(answer: str) -> str:
+    try:
+        return without_json(answer).strip() or "-"
+    except Exception:  # cosmetic: the answer matters more
+        log.exception("cannot convert the JSON of an answer")
+        return answer
 
 
 def _facts(data: Any, key: str = "") -> list[tuple[str, str]]:
     """Flatten JSON into readable (name, value) pairs, leaving out empty values and hashes."""
+    data = _parsed(data)
     if isinstance(data, dict):
         return [fact for k, v in data.items() for fact in _facts(v, str(k))]
     if isinstance(data, list):
@@ -162,7 +240,7 @@ def _details(request: ConfirmationRequest) -> Any:
     try:
         preview = json.loads(request.preview or "null")
     except ValueError:
-        return request.preview
+        return without_json(request.preview or "")
     return preview.get("details", preview) if isinstance(preview, dict) else preview
 
 
@@ -173,7 +251,7 @@ _KEY_FACTS = re.compile(r"title|name|replace|problem|service|refused|reject", re
 def confirmation_embed(requests: list[ConfirmationRequest]) -> discord.Embed:
     """The model's own words, then one line of facts that do not come from it."""
     def plain(text: str, limit: int) -> str:
-        text = discord.utils.escape_markdown(" ".join(text.split()))
+        text = discord.utils.escape_markdown(" ".join(without_json(text).split()))
         return text if len(text) <= limit else f"{text[:limit - 1]}…"
 
     room = 3900 // len(requests)
@@ -192,7 +270,7 @@ def confirmation_details(requests: list[ConfirmationRequest]) -> str:
     """Everything that is known about the actions, unabridged."""
     parts = []
     for i, request in enumerate(requests, 1):
-        parts.append(f"**{i}. {request.summary}**\n{outline({'tool': request.tool, 'parameters': request.args})}")
+        parts.append(f"**{i}. {without_json(request.summary)}**\n{outline({'tool': request.tool, 'parameters': request.args})}")
         if (details := _details(request)) is not None:
             parts.append(outline({"preview": details}))
     return "\n\n".join(parts)
@@ -486,7 +564,7 @@ class ChatBot(discord.Client):
 
     async def _post(self, thread: discord.Thread, answer: str, ui: ThreadUI) -> None:
         await ui.clear()
-        for chunk in split_message(without_json(answer)):
+        for chunk in split_message(_readable(answer)):
             await thread.send(chunk)
         if ui.images:
             try:
