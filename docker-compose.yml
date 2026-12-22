@@ -1,0 +1,23 @@
+# Add this service to the compose file that runs plex-stack-mcp, on a network they share.
+services:
+  arr-chatbot:
+    image: ghcr.io/lasardinetechnologique/arr_chatbot:latest
+    # Or build locally: replace the line above with "build: ."
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      TZ: ${TZ:-UTC}
+      DISCORD_TOKEN: ${DISCORD_TOKEN:?}
+      DISCORD_CHANNEL_ID: ${DISCORD_CHANNEL_ID:?}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:?}
+      OPENROUTER_MODEL: ${OPENROUTER_MODEL:-mistralai/mistral-5-nano}
+      OPENROUTER_REASONING_EFFORT: ${OPENROUTER_REASONING_EFFORT:-high}
+      MCP_URL: ${MCP_URL:-http://plex-stack-mcp:8765/mcp}
+      MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:?}
+    # networks: [media]

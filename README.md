@@ -1,0 +1,106 @@
+# arr_chatbot
+
+A Discord chatbot for the administrators of a Plex server. It drives the whole stack (Sonarr, Radarr, Prowlarr,
+qBittorrent, Plex, Seerr, Wizarr) through the [plex-stack MCP server](https://github.com/lasardinetechnologique/arr_mcp),
+with Mistral 5 Nano on OpenRouter.
+
+```
+Discord channel <-> arr_chatbot --> OpenRouter (Mistral 5 Nano, high reasoning effort)
+                         |
+                         +--------> plex-stack-mcp:8765/mcp --> Sonarr, Radarr, Plex...
+```
+
+## How it behaves
+
+- It answers every message posted in **one dedicated channel**, and ignores all the others. No mention needed.
+- Each message in the channel opens a **thread**, and each thread is a separate conversation. Continue in the thread.
+- It answers **in the language you write in**.
+- Destructive actions show what will be done, with ✅ / ❌ buttons. Anyone in the channel can answer.
+  After 10 minutes, or if you write a new message instead, the action is cancelled.
+- Images attached to a message can be used as Plex posters or backgrounds.
+
+> [!WARNING]
+> The bot does not check who is writing: **anyone who can post in the channel controls the stack.**
+> Only use it on a server or channel restricted to administrators.
+
+## Installation
+
+### 1. Discord
+
+1. Create an application in the [developer portal](https://discord.com/developers/applications).
+2. In **Bot**: turn off *Public Bot*, turn on **Message Content Intent**, then *Reset Token* to get `DISCORD_TOKEN`.
+   If *Public Bot* cannot be turned off, first set *Installation > Install Link* to *None*.
+3. In **OAuth2 > URL Generator**, tick `bot`, then these permissions: *View Channels*, *Send Messages*,
+   *Create Public Threads*, *Send Messages in Threads*, *Embed Links*, *Attach Files*, *Read Message History*.
+   Open the generated URL and add the bot to your server.
+4. Turn on developer mode in Discord (Settings > Advanced), right-click the channel, *Copy Channel ID*:
+   that is `DISCORD_CHANNEL_ID`.
+
+### 2. OpenRouter
+
+Create a key at <https://openrouter.ai/settings/keys>, ideally with a credit limit.
+
+The bot asks for the cheapest provider. Conversations, including titles and user names, are sent to it; the cheapest
+offer may retain them or use them for training, depending on the provider's terms. Your
+[privacy settings](https://openrouter.ai/settings/privacy) decide which offers are allowed: if requests fail because no
+endpoint matches your data policy, that is where to look.
+
+### 3. The MCP server
+
+If the server sets `MCP_ALLOWED_HOSTS`, add the internal name the bot uses, **port included**. Otherwise it
+rejects the bot's requests:
+
+```yaml
+MCP_ALLOWED_HOSTS: mcp.example.com,plex-stack-mcp:8765
+```
+
+### 4. Docker
+
+Copy the service from `docker-compose.yml` into the compose file of your stack, on a network shared with
+`plex-stack-mcp`, and add the variables from `.env.example` to your `.env`. Then:
+
+```bash
+docker compose up -d
+docker compose run --rm arr-chatbot arr-chatbot --check
+```
+
+`--check` tests the MCP server and the OpenRouter key. No port is exposed and nothing is stored on disk.
+
+The image is published by GitHub Actions to `ghcr.io/lasardinetechnologique/arr_chatbot` for amd64 and arm64: `latest` (and `1`)
+after tests pass, `staging` for the latest build of `main`, and one tag per commit.
+
+## Configuration
+
+| Variable | Default | |
+|---|---|---|
+| `DISCORD_TOKEN` | required | Bot token |
+| `DISCORD_CHANNEL_ID` | required | The dedicated channel |
+| `OPENROUTER_API_KEY` | required | |
+| `MCP_AUTH_TOKEN` | required | Same key as the MCP server (the first one if there are several) |
+| `MCP_URL` | `http://plex-stack-mcp:8765/mcp` | |
+| `OPENROUTER_MODEL` | `mistralai/mistral-5-nano` | Any OpenRouter model with tool calling and reasoning |
+| `OPENROUTER_REASONING_EFFORT` | `high` | `low`, `high` or `max` |
+| `TZ` | `UTC` | Used for "today", "this week"... |
+
+Every variable also accepts a `_FILE` suffix pointing to a file (Docker secrets).
+
+## Safety
+
+- **Confirmations are enforced by the code, not by the model.** The model never sees the MCP's `confirm` parameter.
+  Every tool that has one needs a click, as do password resets and any `stack_raw_api` call other than GET.
+- **Everything else runs without asking**: adding media, starting searches, pausing torrents, editing settings
+  covered by a dedicated tool...
+- **Credentials** in `stack_raw_api` responses are masked before they reach the model. Requests that contain the
+  mask are refused, so that it can never overwrite a real password.
+
+## Conversations and restarts
+
+Conversations live in memory. After a restart, the bot rebuilds them from the thread's messages, without the details of
+earlier tool results. A confirmation prompt left open by a restart no longer works, and nothing is executed.
+
+## Development
+
+```bash
+uv sync --extra dev
+uv run pytest        # offline tests (fake model, in-process MCP server)
+```

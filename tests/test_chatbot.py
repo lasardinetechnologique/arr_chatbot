@@ -1,0 +1,381 @@
+"""Offline tests: fake model, in-process MCP server, no Discord connection."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from types import SimpleNamespace
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import discord
+import httpx
+import pytest
+from mcp.client.client import Client
+from mcp.server.mcpserver import MCPServer
+
+from arr_chatbot.agent import Agent, Conversation, Decision, trim
+from arr_chatbot.bot import ChatBot, ConfirmView, Session, confirmation_view, split_message
+from arr_chatbot.config import ConfigError, load_config
+from arr_chatbot.llm import LLMError, OpenRouter
+from arr_chatbot.tools import REDACTED, Toolbox
+
+ENV = {"DISCORD_TOKEN": "d", "DISCORD_CHANNEL_ID": "42", "OPENROUTER_API_KEY": "o", "MCP_AUTH_TOKEN": "k1,k2"}
+
+
+class Stack:
+    """Fake plex-stack MCP server recording what is really executed."""
+
+    def __init__(self) -> None:
+        self.executed: list[Any] = []
+        self.mcp = MCPServer("fake", instructions="Fake stack.")
+
+        @self.mcp.tool()
+        async def radarr_lookup(term: str) -> str:
+            """Search a movie."""
+            self.executed.append(("lookup", term))
+            return json.dumps([{"title": term}])
+
+        @self.mcp.tool()
+        async def radarr_delete_movie(movie_id: int, confirm: bool = False) -> str:
+            """Delete a movie."""
+            if not confirm:
+                return json.dumps({"dry_run": True, "details": {"title": "Dune"}})
+            self.executed.append(("delete", movie_id))
+            return json.dumps({"deleted": movie_id})
+
+        @self.mcp.tool()
+        async def stack_raw_api(instance: str, method: str, path: str, json_body: Any = None,
+                                confirm: bool = False) -> str:
+            """Raw call."""
+            if method == "DELETE" and not confirm:
+                return json.dumps({"dry_run": True})
+            self.executed.append((method, path))
+            return json.dumps({"apiKey": "s3cret", "fields": [{"name": "password", "value": "hunter2"}], "port": 1})
+
+    def toolbox(self) -> Toolbox:
+        return Toolbox(lambda: Client(self.mcp))
+
+
+class FakeLLM:
+    def __init__(self, *replies: Any) -> None:
+        self.replies = list(replies)
+        self.requests: list[dict] = []
+
+    async def complete(self, messages: list, tools: list, *, allow_tools: bool = True) -> dict:
+        self.requests.append(json.loads(json.dumps({"messages": messages, "tools": tools, "allow": allow_tools})))
+        reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+
+class FakeUI:
+    def __init__(self, approve: bool = True) -> None:
+        self.approve = approve
+        self.requests: list = []
+        self.steps: list[str] = []
+
+    async def progress(self, tool: str) -> None:
+        self.steps.append(tool)
+
+    async def confirm(self, request: Any) -> Decision:
+        self.requests.append(request)
+        return Decision(self.approve, "approved by Alex" if self.approve else "declined by Alex")
+
+
+def call(name: str, args: Any, id: str = "c1") -> dict:
+    return {"id": id, "type": "function", "function": {
+        "name": name, "arguments": args if isinstance(args, str) else json.dumps(args)}}
+
+
+def calls(*tool_calls: dict) -> dict:
+    return {"role": "assistant", "content": "", "tool_calls": list(tool_calls)}
+
+
+def say(text: str) -> dict:
+    return {"role": "assistant", "content": text}
+
+
+def make_agent(llm: Any, stack: Stack) -> Agent:
+    return Agent(llm, stack.toolbox(), ZoneInfo("Europe/Paris"))
+
+
+# ------------------------------------------------------------------ config
+
+def test_config():
+    c = load_config(ENV)
+    assert (c.channel_id, c.mcp_auth_token, c.model, c.reasoning_effort) == (
+        42, "k1", "mistralai/mistral-5-nano", "high")
+    assert "'d'" not in repr(c) and "k1" not in repr(c)
+
+
+def test_config_from_file(tmp_path):
+    (tmp_path / "t").write_text("from-file\n")
+    env = {**ENV, "DISCORD_TOKEN": "", "DISCORD_TOKEN_FILE": str(tmp_path / "t")}
+    assert load_config(env).discord_token == "from-file"
+
+
+@pytest.mark.parametrize("change", [{"DISCORD_TOKEN": ""}, {"DISCORD_CHANNEL_ID": "#admin"}, {"TZ": "Mars/Base"},
+                                    {"OPENROUTER_REASONING_EFFORT": "huge"}])
+def test_config_errors(change):
+    with pytest.raises(ConfigError):
+        load_config({**ENV, **change})
+
+
+# ------------------------------------------------------------------- agent
+
+async def test_tool_round_trip():
+    stack, ui = Stack(), FakeUI()
+    llm = FakeLLM(calls(call("radarr_lookup", {"term": "Dune"})), say("Trouvé."))
+    conv = Conversation()
+    assert await make_agent(llm, stack).run(conv, "[Alex] cherche Dune", [], ui) == "Trouvé."
+    assert stack.executed == [("lookup", "Dune")] and ui.steps == ["radarr_lookup"] and not ui.requests
+    assert [m["role"] for m in conv.messages] == ["user", "assistant", "tool", "assistant"]
+    assert "Fake stack." in llm.requests[0]["messages"][0]["content"]
+
+
+async def test_model_never_sees_confirm():
+    llm = FakeLLM(say("ok"))
+    await make_agent(llm, Stack()).run(Conversation(), "hi", [], FakeUI())
+    tools = {t["function"]["name"]: t["function"]["parameters"]["properties"] for t in llm.requests[0]["tools"]}
+    assert all("confirm" not in p for p in tools.values())
+    assert "user_summary" in tools["radarr_delete_movie"] and "user_summary" not in tools["radarr_lookup"]
+
+
+@pytest.mark.parametrize("approve", [True, False])
+async def test_destructive_tool_needs_a_human(approve):
+    stack, ui = Stack(), FakeUI(approve)
+    # The model tries to confirm by itself
+    llm = FakeLLM(calls(call("radarr_delete_movie", {"movie_id": 7, "confirm": True, "user_summary": "Supprimer Dune"})),
+                  say("fini"))
+    conv = Conversation()
+    await make_agent(llm, stack).run(conv, "supprime Dune", [], ui)
+    [request] = ui.requests
+    assert request.args == {"movie_id": 7} | ({"confirm": True} if approve else {})  # added after approval only
+    assert request.summary == "Supprimer Dune" and "Dune" in request.preview
+    assert stack.executed == ([("delete", 7)] if approve else [])
+    assert ("NOT executed" in conv.messages[2]["content"]) is not approve
+
+
+@pytest.mark.parametrize("method,asks", [("GET", False), ("POST", True), ("PUT", True), ("DELETE", True), ("get", True)])
+async def test_raw_api_writes_need_a_human(method, asks):
+    stack, ui = Stack(), FakeUI(approve=False)
+    llm = FakeLLM(calls(call("stack_raw_api", {"instance": "radarr", "method": method, "path": "/x"})), say("ok"))
+    await make_agent(llm, stack).run(Conversation(), "go", [], ui)
+    assert bool(ui.requests) is asks
+    assert bool(stack.executed) is not asks
+
+
+async def test_raw_api_credentials_are_masked_and_never_written_back():
+    stack = Stack()
+    box = stack.toolbox()
+    ok, text = await box.call("stack_raw_api", {"instance": "r", "method": "GET", "path": "/x"})
+    assert ok and "s3cret" not in text and "hunter2" not in text and '"port":1' in text
+    ok, text = await box.call("stack_raw_api", {"instance": "r", "method": "PUT", "path": "/x",
+                                                "json_body": {"apiKey": REDACTED}})
+    assert not ok and stack.executed == [("GET", "/x")]
+
+
+async def test_bad_calls_are_reported_to_the_model():
+    llm = FakeLLM(calls(call("nope", {}), call("radarr_lookup", "{oops", "c2"), call("radarr_lookup", {}, "c3")), say("ok"))
+    conv = Conversation()
+    await make_agent(llm, Stack()).run(conv, "go", [], FakeUI())
+    results = [m for m in conv.messages if m["role"] == "tool"]
+    assert [r["tool_call_id"] for r in results] == ["c1", "c2", "c3"]
+    assert all(r["content"].startswith("Error") for r in results)
+
+
+async def test_history_survives_a_model_failure():
+    stack, conv = Stack(), Conversation()
+    agent = make_agent(FakeLLM(calls(call("radarr_lookup", {"term": "Dune"})), LLMError("down"), say("ok")), stack)
+    with pytest.raises(LLMError):
+        await agent.run(conv, "one", [], FakeUI())
+    assert conv.messages[-1]["role"] == "tool"
+    assert await agent.run(conv, "two", [], FakeUI()) == "ok"
+
+
+async def test_history_stays_valid_when_interrupted():
+    class BrokenUI(FakeUI):
+        async def confirm(self, request):
+            raise RuntimeError("discord down")
+
+    conv = Conversation()
+    llm = FakeLLM(calls(call("radarr_delete_movie", {"movie_id": 1}), call("radarr_lookup", {"term": "x"}, "c2")))
+    with pytest.raises(RuntimeError):
+        await make_agent(llm, Stack()).run(conv, "go", [], BrokenUI())
+    assert [m.get("tool_call_id") for m in conv.messages[2:]] == ["c1", "c2"]
+
+
+async def test_step_limit():
+    llm = FakeLLM(*[calls(call("radarr_lookup", {"term": "x"})) for _ in range(24)], say("bilan"))
+    assert await make_agent(llm, Stack()).run(Conversation(), "go", [], FakeUI()) == "bilan"
+    assert [r["allow"] for r in llm.requests] == [True] * 24 + [False]
+
+
+async def test_images_are_only_sent_during_their_turn():
+    llm, conv = FakeLLM(say("ok")), Conversation()
+    await make_agent(llm, Stack()).run(conv, "poster", ["https://cdn/x.png"], FakeUI())
+    assert llm.requests[0]["messages"][1]["content"][1]["image_url"]["url"] == "https://cdn/x.png"
+    assert conv.messages[0]["content"] == "poster"
+
+
+def test_trim_cuts_on_a_user_message():
+    turn = [{"role": "user", "content": "u" * 100}, calls(call("t", {})), {"role": "tool", "content": "r" * 100}]
+    out = trim(turn * 10, limit=2000)
+    assert out[0]["role"] == "user" and 0 < len(out) < 30 and len(out) % 3 == 0
+    assert trim(turn, limit=10) == turn  # the latest turn is always kept
+
+
+# --------------------------------------------------------------------- llm
+
+def router(*responses: httpx.Response, seen: list | None = None) -> OpenRouter:
+    queue = list(responses)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if seen is not None:
+            seen.append(json.loads(request.content))
+        return queue.pop(0)
+
+    return OpenRouter("key", "m", "high", transport=httpx.MockTransport(handler), retry_delay=0)
+
+
+def completion(**message: Any) -> httpx.Response:
+    return httpx.Response(200, json={"choices": [{"message": message}]})
+
+
+async def test_llm_request_and_reasoning_round_trip():
+    seen: list = []
+    details = [{"type": "reasoning.text", "text": "hmm"}]
+    llm = router(completion(content=None, tool_calls=[call("t", {})], reasoning_details=details), seen=seen)
+    message = await llm.complete([{"role": "user", "content": "x"}], [{"type": "function"}])
+    assert message["reasoning_details"] == details and message["content"] == ""
+    assert seen[0]["reasoning"] == {"effort": "high"} and seen[0]["provider"] == {"sort": "price"}
+
+
+async def test_llm_retries_transient_errors_only():
+    ok = completion(content="hi")
+    embedded = httpx.Response(200, json={"error": {"code": 502, "message": "bad gateway"}})
+    assert (await router(httpx.Response(429), embedded, ok).complete([], []))["content"] == "hi"
+    with pytest.raises(LLMError, match="no credits"):
+        await router(httpx.Response(402, json={"error": {"code": 402, "message": "no credits"}}), ok).complete([], [])
+
+
+# ----------------------------------------------------------------- discord
+
+@pytest.mark.parametrize("text", ["short", "word " * 1500, "x" * 5000, "a\n```json\n" + "line of code\n" * 400 + "```\nend"])
+def test_split_message(text):
+    chunks = split_message(text)
+    assert all(0 < len(c) <= 2000 for c in chunks)
+    assert all(c.count("```") % 2 == 0 for c in chunks)
+    assert sum(c.count("line of code") for c in chunks) == text.count("line of code")
+    assert sum(c.count("x") for c in chunks) == text.count("x")
+
+
+def fake_interaction() -> Any:
+    edits: list = []
+
+    async def edit_message(**kw: Any) -> None:
+        edits.append(kw)
+
+    async def defer() -> None:
+        pass
+
+    return SimpleNamespace(user=SimpleNamespace(display_name="Alex"), edits=edits,
+                           response=SimpleNamespace(edit_message=edit_message, defer=defer))
+
+
+async def test_confirm_view():
+    view = ConfirmView(discord.Embed())
+    waiter = asyncio.create_task(view.wait_decision())
+    first, second = fake_interaction(), fake_interaction()
+    await view.approve.callback(first)
+    await view.decline.callback(second)  # too late
+    assert (await waiter) == Decision(True, "approved by Alex")
+    assert first.edits[0]["view"] is None and not second.edits
+
+
+async def test_confirm_view_timeout():
+    assert not (await ConfirmView(discord.Embed()).wait_decision(timeout=0.01)).approved
+
+
+def test_confirmation_embed_fits_discord_limits():
+    request = SimpleNamespace(tool="t", args={"ids": list(range(2000))}, summary="s" * 900,
+                              preview=json.dumps({"details": "```" + "p" * 9000}))
+    embed, full = confirmation_view(request)
+    assert len(embed.description) <= 4096 and "1999" in full
+
+
+class FakeThread:
+    def __init__(self, id: int = 1) -> None:
+        self.id, self.sent = id, []
+
+    def typing(self) -> Any:
+        class Ctx:
+            async def __aenter__(self): ...
+            async def __aexit__(self, *a): ...
+        return Ctx()
+
+    async def send(self, content: str | None = None, **kw: Any) -> Any:
+        self.sent.append(content if content is not None else kw)
+
+        async def noop(**kw: Any) -> None: ...
+        return SimpleNamespace(edit=noop, delete=noop)
+
+
+def fake_message(text: str, id: int = 1) -> Any:
+    return SimpleNamespace(id=id, content=text, attachments=[], author=SimpleNamespace(display_name="Alex", bot=False))
+
+
+async def test_new_message_cancels_a_pending_confirmation():
+    stack = Stack()
+    llm = FakeLLM(calls(call("radarr_delete_movie", {"movie_id": 7})), say("annulé"), say("salut"))
+    bot = ChatBot(make_agent(llm, stack), 42)
+    thread = FakeThread()
+    first = asyncio.create_task(bot._handle(fake_message("supprime"), thread))
+    session: Session = bot._session(1)
+    async with asyncio.timeout(5):
+        while not session.pending:
+            await asyncio.sleep(0.01)
+        await bot._handle(fake_message("non attends", id=2), thread)
+        await first
+    assert stack.executed == []
+    assert [s for s in thread.sent if isinstance(s, str) and not s.startswith("-#")] == ["annulé", "salut"]
+
+
+async def test_errors_are_shown():
+    bot = ChatBot(make_agent(FakeLLM(LLMError("no credits")), Stack()), 42)
+    thread = FakeThread()
+    await bot._handle(fake_message("hi"), thread)
+    assert thread.sent == ["⚠️ no credits"]
+
+
+async def test_other_channels_and_bots_are_ignored():
+    bot = ChatBot(None, 42)
+    human, robot = SimpleNamespace(bot=False), SimpleNamespace(bot=True)
+    for author, channel in ((human, 43), (robot, 42)):
+        # Would fail on the missing create_thread / agent if it were handled
+        await bot.on_message(SimpleNamespace(author=author, type=discord.MessageType.default, content="x",
+                                             attachments=[], channel=SimpleNamespace(id=channel)))
+
+
+async def test_rebuild_after_restart():
+    bot = ChatBot(None, 42)
+    bot._connection.user = me = SimpleNamespace(bot=True)
+    alex = SimpleNamespace(display_name="Alex", bot=False)
+
+    def msg(author, content, type=discord.MessageType.default):
+        return SimpleNamespace(author=author, content=content, attachments=[], type=type)
+
+    past = [msg(alex, "", discord.MessageType.thread_starter_message), msg(me, "part 1"), msg(me, "part 2"),
+            msg(me, "⚠️ error"), msg(alex, "next")]
+
+    class Thread:
+        id, parent = 1, None
+
+        async def history(self, **kw):
+            for m in reversed(past):
+                yield m
+
+    assert await bot._rebuild(Thread(), SimpleNamespace(id=9)) == [
+        {"role": "assistant", "content": "part 1\npart 2"}, {"role": "user", "content": "[Alex] next"}]
