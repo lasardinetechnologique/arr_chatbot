@@ -9,7 +9,7 @@ from __future__ import annotations
 import base64
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -97,6 +97,14 @@ class ToolSpec:
             description += _GUARD_NOTE
         return {"type": "function",
                 "function": {"name": self.name, "description": description, "parameters": schema}}
+
+
+@dataclass(frozen=True)
+class LocalTool:
+    """A tool provided by the bot itself rather than by the MCP server."""
+
+    spec: ToolSpec
+    run: Callable[[dict[str, Any]], Awaitable[str]]
 
 
 def _redact(value: Any) -> Any:

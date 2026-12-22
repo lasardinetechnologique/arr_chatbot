@@ -138,6 +138,9 @@ jobs:
           [ "$rc" = "1" ] || { echo "expected: refusal to start (code 1), got: $rc"; exit 1; }
           echo "$OUT" | grep -q DISCORD_TOKEN
 
+      - name: Test data volume is writable
+        run: docker run --rm --read-only --cap-drop ALL -v data:/data --entrypoint touch "$IMAGE" /data/test
+
       - name: Test runs on a read-only filesystem and reports unhealthy when offline
         run: |
           set +e

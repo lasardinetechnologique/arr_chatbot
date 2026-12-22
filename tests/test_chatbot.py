@@ -17,6 +17,7 @@ from mcp.server.mcpserver import Image, MCPServer
 from arr_chatbot.agent import Agent, Conversation, Decision, trim
 from arr_chatbot.bot import ChatBot, ConfirmView, Session, confirmation_view, split_message
 from arr_chatbot.config import ConfigError, load_config
+from arr_chatbot.followups import LIFETIME, MAX_DELAY, FollowUps
 from arr_chatbot.llm import LLMError, OpenRouter
 from arr_chatbot.tools import REDACTED, Toolbox, label
 
@@ -384,6 +385,62 @@ async def test_new_message_cancels_a_pending_confirmation():
         await first
     assert stack.executed == []
     assert [s for s in thread.sent if isinstance(s, str) and not s.startswith("-#")] == ["annulé", "salut"]
+
+
+async def test_follow_up_lifecycle(tmp_path, monkeypatch):
+    path = tmp_path / "f.json"
+    stack = Stack()
+    llm = FakeLLM(
+        calls(call("bot_follow_up", {"task": "attendre Dune"})), say("je surveille"),
+        say("WAIT"), LLMError("down"),
+        calls(call("radarr_lookup", {"term": "Dune"})), say("c'est prêt"), say("de rien"))
+    thread = FakeThread()
+    bot = ChatBot(make_agent(llm, stack), 42, FollowUps(path))
+    monkeypatch.setattr(bot, "get_channel", lambda id: thread)
+    await bot._handle(fake_message("préviens-moi"), thread)
+    thread.sent.clear()
+
+    [item] = FollowUps(path).items.values()  # survives a restart
+    assert item.task == "attendre Dune" and item.thread_id == 1
+    [live] = bot._follow_ups.items.values()
+    assert not bot._follow_ups.due(live.created) and bot._follow_ups.due(live.next_check)
+
+    await bot._check(live)  # not ready
+    await bot._check(live)  # model unavailable
+    assert thread.sent == [] and bot._follow_ups.items and live.checks == 2
+    assert "bot_follow_up" not in str(llm.requests[2]["tools"])  # a check cannot create another one
+
+    await bot._check(live)
+    assert thread.sent == ["c'est prêt"] and not bot._follow_ups.items and not FollowUps(path).items
+    await bot._handle(fake_message("merci", id=2), thread)
+    assert "c'est prêt" in str(llm.requests[-1]["messages"])
+
+
+async def test_follow_up_last_check_always_reports(monkeypatch):
+    follow_ups = FollowUps(None)
+    [create, active, cancel] = [t.run for t in follow_ups.tools(1)]
+    await create({"task": "a"})
+    await create({"task": "b"})
+    assert len(json.loads(await active({}))) == 2
+    assert await cancel({"follow_up_id": 2}) == "Cancelled." and (await cancel({"follow_up_id": 2})).startswith("Error")
+    item = follow_ups.items[1]
+    for _ in range(20):
+        item.postpone(0)
+    assert item.next_check == MAX_DELAY
+    item.created -= LIFETIME
+    thread = FakeThread()
+    llm = FakeLLM(say("toujours rien après 7 jours"))
+    bot = ChatBot(make_agent(llm, Stack()), 42, follow_ups)
+    monkeypatch.setattr(bot, "get_channel", lambda id: thread)
+    await bot._check(item)
+    assert "last check" in llm.requests[0]["messages"][1]["content"]
+    assert thread.sent == ["toujours rien après 7 jours"] and not follow_ups.items
+
+
+def test_unreadable_follow_ups_do_not_prevent_startup(tmp_path):
+    (tmp_path / "f.json").write_text("{broken")
+    assert FollowUps(tmp_path / "f.json").items == {}
+    assert FollowUps(tmp_path / "missing" / "f.json").save() is False
 
 
 async def test_errors_are_shown():

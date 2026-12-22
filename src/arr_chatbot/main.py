@@ -13,6 +13,7 @@ import discord
 from .agent import Agent
 from .bot import HEALTH_FILE, ChatBot
 from .config import Config, ConfigError, load_config
+from .followups import FollowUps
 from .llm import LLMError, OpenRouter
 from .tools import Toolbox, ToolsUnavailable
 
@@ -45,7 +46,7 @@ async def run(config: Config) -> None:
     agent = Agent(llm, Toolbox.http(config.mcp_url, config.mcp_auth_token), config.timezone,
                   config.persona)
     try:
-        async with ChatBot(agent, config.channel_id) as bot:
+        async with ChatBot(agent, config.channel_id, FollowUps(config.data_dir / "followups.json")) as bot:
             await bot.start(config.discord_token)
     finally:
         await llm.aclose()

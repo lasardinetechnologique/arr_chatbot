@@ -6,6 +6,7 @@ import asyncio
 import io
 import json
 import logging
+import time
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ import discord
 from discord.ext import tasks
 
 from .agent import Agent, ConfirmationRequest, Conversation, Decision
+from .followups import WAIT, FollowUp, FollowUps
 from .llm import LLMError
 from .tools import ToolImage, ToolsUnavailable
 
@@ -198,17 +200,27 @@ class ThreadUI:
         return decision
 
 
+class SilentUI(ThreadUI):
+    """For automatic checks: nothing is shown, except confirmation prompts."""
+
+    async def progress(self, tool: str) -> None:
+        pass
+
+
 class ChatBot(discord.Client):
-    def __init__(self, agent: Agent, channel_id: int) -> None:
+    def __init__(self, agent: Agent, channel_id: int, follow_ups: FollowUps | None = None) -> None:
         intents = discord.Intents(guilds=True, guild_messages=True, message_content=True)
         super().__init__(intents=intents, allowed_mentions=discord.AllowedMentions.none())
         self._agent = agent
         self._channel_id = channel_id
         self._sessions: OrderedDict[int, Session] = OrderedDict()
         self._online = False
+        self._follow_ups = follow_ups or FollowUps(None)
+        self._checks: dict[int, asyncio.Task[None]] = {}
 
     async def setup_hook(self) -> None:
         self._heartbeat.start()
+        self._run_follow_ups.start()
 
     async def on_ready(self) -> None:
         self._online = True
@@ -229,6 +241,62 @@ class ChatBot(discord.Client):
         """Read by the container's health check."""
         if self._online:
             HEALTH_FILE.touch()
+
+    @tasks.loop(seconds=30)
+    async def _run_follow_ups(self) -> None:
+        if not self._online:
+            return
+        for follow_up in self._follow_ups.due(time.time()):
+            if follow_up.id not in self._checks:
+                task = self._checks[follow_up.id] = asyncio.create_task(self._check(follow_up))
+                task.add_done_callback(lambda _t, id=follow_up.id: self._checks.pop(id, None))
+
+    async def _check(self, follow_up: FollowUp) -> None:
+        try:
+            thread = self.get_channel(follow_up.thread_id) or await self.fetch_channel(follow_up.thread_id)
+        except (discord.NotFound, discord.Forbidden):
+            log.warning("follow-up %d dropped: its thread is gone", follow_up.id)
+            self._follow_ups.remove(follow_up.id)
+            return
+        except discord.HTTPException as e:
+            log.warning("follow-up %d: %s", follow_up.id, e)
+            return  # tried again at the next tick
+        session = self._session(follow_up.thread_id)
+        session.waiting += 1
+        try:
+            async with session.lock:
+                if follow_up.id in self._follow_ups.items:  # may have been cancelled meanwhile
+                    await self._check_locked(follow_up, thread, session)
+        except Exception:
+            log.exception("follow-up %d: unexpected error", follow_up.id)
+        finally:
+            session.waiting -= 1
+
+    async def _check_locked(self, follow_up: FollowUp, thread: discord.Thread, session: Session) -> None:
+        ui = SilentUI(thread, session)
+        now = time.time()
+        last = follow_up.expired(now)
+        prompt = follow_up.prompt(now)
+        follow_up.postpone(now)
+        self._follow_ups.save()
+        try:
+            # A fresh conversation each time: checks must not pile up in the history of the thread
+            answer = await self._agent.run(Conversation(), prompt, [], ui)
+        except (LLMError, ToolsUnavailable) as e:
+            if not last:
+                log.warning("follow-up %d: %s", follow_up.id, e)
+                return
+            answer = f"{WARNING} {e}\n{follow_up.task}"
+        if answer.strip().strip("`*.").startswith(WAIT) and not last:
+            log.info("follow-up %d: not ready after %d checks", follow_up.id, follow_up.checks)
+            return
+        log.info("follow-up %d: finished", follow_up.id)
+        self._follow_ups.remove(follow_up.id)
+        if session.conversation is not None:  # otherwise it will be rebuilt from the thread, report included
+            session.conversation.messages += [
+                {"role": "user", "content": f"[Automatic check] {follow_up.task}"},
+                {"role": "assistant", "content": answer}]
+        await self._post(thread, answer, ui)
 
     async def on_message(self, message: discord.Message) -> None:
         if message.author.bot or message.type not in USER_MESSAGES:
@@ -277,13 +345,17 @@ class ChatBot(discord.Client):
                 if session.conversation is None:
                     session.conversation = Conversation(await self._rebuild(thread, message))
                 text, images = describe(message)
-                answer = await self._agent.run(session.conversation, text, images, ui)
+                answer = await self._agent.run(session.conversation, text, images, ui,
+                                               self._follow_ups.tools(thread.id))
         except (LLMError, ToolsUnavailable) as e:
             log.error("%s", e)
             answer = f"{WARNING} {e}"
         except Exception:
             log.exception("unexpected error")
             answer = f"{WARNING} Unexpected error, see the bot's logs."
+        await self._post(thread, answer, ui)
+
+    async def _post(self, thread: discord.Thread, answer: str, ui: ThreadUI) -> None:
         await ui.clear()
         for chunk in split_message(answer):
             await thread.send(chunk)

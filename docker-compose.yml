@@ -21,4 +21,9 @@ services:
       BOT_PERSONA: ${BOT_PERSONA:-}
       MCP_URL: ${MCP_URL:-http://plex-stack-mcp:8765/mcp}
       MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:?}
+    volumes:
+      - arr_chatbot_data:/data   # active follow-ups
     # networks: [media]
+
+volumes:
+  arr_chatbot_data:

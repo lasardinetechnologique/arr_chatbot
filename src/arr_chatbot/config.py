@@ -26,6 +26,7 @@ class Config:
     reasoning_effort: str = "high"
     timezone: ZoneInfo = ZoneInfo("UTC")
     persona: str = ""  # empty = neutral tone
+    data_dir: Path = Path("/data")
 
 
 def load_config(env: Mapping[str, str] | None = None) -> Config:
@@ -68,4 +69,5 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
         reasoning_effort=effort,
         timezone=timezone,
         persona=get("BOT_PERSONA"),
+        data_dir=Path(get("DATA_DIR", str(Config.data_dir))),
     )

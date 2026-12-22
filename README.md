@@ -18,6 +18,9 @@ Discord channel <-> arr_chatbot --> OpenRouter (Mistral 5 Nano, high reasoning e
 - You can give it a personality with `BOT_PERSONA`. It only changes the tone, never what the bot does.
 - Destructive actions show what will be done, with ✅ / ❌ buttons. Anyone in the channel can answer.
   After 10 minutes, or if you write a new message instead, the action is cancelled.
+- **It follows up by itself.** When something takes time (a download...), it checks again silently, after 5 minutes then less and
+  less often up to once an hour, for 7 days at most. Once it is done, it finishes the job and reports in the thread. Ask "what are you
+  following?" or "stop following X" at any time. A reported issue thus gets a single comment, when it is solved.
 - Images returned by the tools (posters to choose from...) are shown to the model and posted with the answer.
 - Images attached to a message can be used as Plex posters or backgrounds.
 
@@ -66,7 +69,7 @@ docker compose up -d
 docker compose run --rm arr-chatbot arr-chatbot --check
 ```
 
-`--check` tests the MCP server and the OpenRouter key. No port is exposed and nothing is stored on disk.
+`--check` tests the MCP server and the OpenRouter key. No port is exposed.
 
 The image is published by GitHub Actions to `ghcr.io/lasardinetechnologique/arr_chatbot` for amd64 and arm64: `latest` (and `1`)
 after tests pass, `staging` for the latest build of `main`, and one tag per commit.
@@ -83,6 +86,7 @@ after tests pass, `staging` for the latest build of `main`, and one tag per comm
 | `OPENROUTER_MODEL` | `mistralai/mistral-5-nano` | Any OpenRouter model with tool calling and reasoning |
 | `OPENROUTER_REASONING_EFFORT` | `high` | `low`, `high` or `max` |
 | `BOT_PERSONA` | empty | Free-text personality (`BOT_PERSONA_FILE` for a long one). Empty: neutral tone |
+| `DATA_DIR` | `/data` | Where active follow-ups are saved. Not writable: they are lost on restart |
 | `TZ` | `UTC` | Used for "today", "this week"... |
 
 Every variable also accepts a `_FILE` suffix pointing to a file (Docker secrets).
@@ -101,7 +105,7 @@ Every variable also accepts a `_FILE` suffix pointing to a file (Docker secrets)
 ## Conversations and restarts
 
 Conversations live in memory. After a restart, the bot rebuilds them from the thread's messages, without the details of
-earlier tool results. A confirmation prompt left open by a restart no longer works, and nothing is executed.
+earlier tool results. Active follow-ups are kept in the `/data` volume and resume by themselves. A confirmation prompt left open by a restart no longer works, and nothing is executed.
 
 ## Logs
 
