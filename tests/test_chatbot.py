@@ -236,9 +236,9 @@ async def test_history_stays_valid_when_interrupted():
 
 
 async def test_step_limit():
-    llm = FakeLLM(*[calls(call("radarr_lookup", {"term": "x"})) for _ in range(24)], say("bilan"))
+    llm = FakeLLM(*[calls(call("radarr_lookup", {"term": "x"})) for _ in range(49)], say("bilan"))
     assert await make_agent(llm, Stack()).run(Conversation(), "go", [], FakeUI()) == "bilan"
-    assert [r["allow"] for r in llm.requests] == [True] * 24 + [False]
+    assert [r["allow"] for r in llm.requests] == [True] * 49 + [False]
     assert "No more tools" in llm.requests[-1]["messages"][-1]["content"]
 
 

@@ -15,7 +15,7 @@ from .tools import ADVICE_PARAM, AUTONOMY_PARAM, SUMMARY_PARAM, LocalTool, Toolb
 
 log = logging.getLogger(__name__)
 
-MAX_STEPS = 25
+MAX_STEPS = 50
 LAST_STEP = ("[Automatic note] No more tools can be used for this request. Answer the user now, in their language, with what "
              "you found, and say plainly what is missing and how to ask for the rest.")
 MAX_BATCH = 10  # actions on one confirmation prompt
