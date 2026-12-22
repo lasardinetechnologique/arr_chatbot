@@ -73,6 +73,63 @@ def describe(message: discord.Message) -> tuple[str, list[str]]:
     return "\n".join(lines), images
 
 
+def outline(data: Any, depth: int = 0) -> str:
+    """JSON data as a readable nested list, with nothing left out except empty values."""
+    pad = "  " * depth
+    if isinstance(data, dict):
+        lines = []
+        for key, value in data.items():
+            if value is None or value in ("", [], {}):
+                continue
+            name = str(key).replace("_", " ")
+            if isinstance(value, dict) or (isinstance(value, list) and any(isinstance(v, (dict, list)) for v in value)):
+                lines.append(f"{pad}- **{name}**:\n{outline(value, depth + 1)}")
+            else:
+                lines.append(f"{pad}- **{name}**: {outline(value)}")
+        return "\n".join(lines)
+    if isinstance(data, list):
+        if not any(isinstance(v, (dict, list)) for v in data):
+            return ", ".join(outline(v) for v in data)
+        return "\n".join(f"{pad}- {outline(v, depth).lstrip().removeprefix('- ')}" for v in data)
+    if isinstance(data, bool):
+        return "✓" if data else "✗"
+    return discord.utils.escape_markdown(str(data))
+
+
+def without_json(text: str) -> str:
+    """Models sometimes copy a tool result as is: show it as a list instead."""
+    decoder = json.JSONDecoder()
+    text = re.sub(r"```\w*\s*(?=[{\[])(.*?)```", lambda m: m[1] if _is_json(m[1]) else m[0], text, flags=re.DOTALL)
+    out, position, fenced = "", 0, False
+    while position < len(text):
+        end = text.find("\n", position) + 1 or len(text)
+        line = text[position:end]
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+        if not fenced and line.lstrip().startswith(("{", "[")):
+            start = position + len(line) - len(line.lstrip())
+            try:
+                data, stop = decoder.raw_decode(text, start)
+            except ValueError:
+                data = stop = None
+            # "[1]" or "[image 1]" at the start of a sentence is not a data dump
+            if stop and (isinstance(data, dict) or any(isinstance(v, (dict, list)) for v in data)):
+                out += (outline(data) or "-") + ("\n" if stop < len(text) and text[stop] != "\n" else "")
+                position = stop
+                continue
+        out += line
+        position = end
+    return out
+
+
+def _is_json(text: str) -> bool:
+    try:
+        json.loads(text)
+    except ValueError:
+        return False
+    return True
+
+
 def _facts(data: Any, key: str = "") -> list[tuple[str, str]]:
     """Flatten JSON into readable (name, value) pairs, leaving out empty values and hashes."""
     if isinstance(data, dict):
@@ -131,9 +188,14 @@ def confirmation_embed(requests: list[ConfirmationRequest]) -> discord.Embed:
     return discord.Embed(description="\n\n".join(blocks), colour=discord.Colour.orange())
 
 
-def confirmation_json(requests: list[ConfirmationRequest]) -> str:
-    return json.dumps([{"tool": r.tool, "parameters": r.args, "preview": _details(r)} for r in requests],
-                      ensure_ascii=False, indent=2)
+def confirmation_details(requests: list[ConfirmationRequest]) -> str:
+    """Everything that is known about the actions, unabridged."""
+    parts = []
+    for i, request in enumerate(requests, 1):
+        parts.append(f"**{i}. {request.summary}**\n{outline({'tool': request.tool, 'parameters': request.args})}")
+        if (details := _details(request)) is not None:
+            parts.append(outline({"preview": details}))
+    return "\n\n".join(parts)
 
 
 class ConfirmView(discord.ui.View):
@@ -185,8 +247,12 @@ class ConfirmView(discord.ui.View):
 
     @discord.ui.button(emoji="🔍", style=discord.ButtonStyle.secondary)
     async def details(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
-        file = discord.File(io.BytesIO(confirmation_json(self.requests).encode()), filename="details.json")
-        await interaction.response.send_message(file=file, ephemeral=True)
+        text = confirmation_details(self.requests)
+        if len(text) <= MESSAGE_LIMIT:
+            await interaction.response.send_message(text, ephemeral=True)
+        else:
+            file = discord.File(io.BytesIO(text.encode()), filename="details.md")
+            await interaction.response.send_message(file=file, ephemeral=True)
 
 
 class Session:
@@ -420,7 +486,7 @@ class ChatBot(discord.Client):
 
     async def _post(self, thread: discord.Thread, answer: str, ui: ThreadUI) -> None:
         await ui.clear()
-        for chunk in split_message(answer):
+        for chunk in split_message(without_json(answer)):
             await thread.send(chunk)
         if ui.images:
             try:

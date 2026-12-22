@@ -57,7 +57,7 @@ Behaviour:
 - An image attached to a message comes with its URL, which tools that take an image URL can use directly.
 
 Format: Discord Markdown, concise. No tables (Discord does not render them): use short lists. Prefer
-readable names to technical identifiers.
+readable names to technical identifiers. Never show JSON or raw tool output: say what it means, in plain words.
 
 {persona}Today is {today} (time zone: {tz}).
 

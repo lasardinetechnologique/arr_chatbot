@@ -15,7 +15,7 @@ from mcp.client.client import Client
 from mcp.server.mcpserver import Image, MCPServer
 
 from arr_chatbot.agent import Agent, ConfirmationRequest, Conversation, Decision, trim
-from arr_chatbot.bot import ChatBot, ConfirmView, Session, confirmation_embed, confirmation_json, split_message
+from arr_chatbot.bot import ChatBot, ConfirmView, Session, confirmation_details, confirmation_embed, split_message, without_json
 from arr_chatbot.config import ConfigError, load_config
 from arr_chatbot.followups import LIFETIME, MAX_DELAY, FollowUps
 from arr_chatbot.llm import LLMError, OpenRouter
@@ -365,7 +365,7 @@ def test_confirmation_embed_is_readable():
         "Le film manquait. Je te le conseille.",
         "↳ `arr_import_files` · instance: radarr · paths: Cellule.211.2010.MULTI.mkv · mode: copy"
         " · refused because: Not an upgrade · title: Cell 211 (2009) · replaces existing file: ✗"]
-    assert "4F23B1" in confirmation_json([request])
+    assert "4F23B1" in confirmation_details([request])
     batch = confirmation_embed([request, request]).description
     assert "**1. Importer" in batch and "**2. Importer" in batch
 
@@ -374,7 +374,18 @@ def test_confirmation_embed_is_readable():
 def test_confirmation_embed_fits_discord_limits(count):
     request = ConfirmationRequest("t" * 40, {"ids": list(range(2000))}, "s_" * 900, json.dumps({"details": {"title": "p*" * 9000}}), "a_" * 900)
     assert len(confirmation_embed([request] * count).description) <= 4096
-    assert "1999" in confirmation_json([request])
+    assert "1999" in confirmation_details([request])
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ('Voici :\n```json\n{"title": "Dune", "ok": true, "tags": ["a", "b"], "none": null}\n```\nFin',
+     "Voici :\n- **title**: Dune\n- **ok**: ✓\n- **tags**: a, b\n\nFin"),
+    ('[{"title": "Dune", "file": {"size": 3}}, {"title": "Heat"}]',
+     "- **title**: Dune\n- **file**:\n  - **size**: 3\n- **title**: Heat"),
+    ("```bash\n{ echo a; }\n```", None), ("[1] une note", None), ("[image 1] ici", None), ("{pas du json}", None),
+    ("```yaml\nimage: x\n```", None), ("Rien à signaler", None), ("", None)])
+def test_json_is_never_shown_raw(text, expected):
+    assert without_json(text) == (text if expected is None else expected)
 
 
 async def test_actions_of_a_step_are_confirmed_together():
