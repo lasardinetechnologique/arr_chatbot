@@ -626,3 +626,28 @@ async def test_old_results_are_condensed():
     await agent.run(conv, "two", [], FakeUI())
     last = llm.requests[-1]["messages"]
     assert "reasoning_details" not in str(last) and len(last[3]["content"]) < 2200 and "shortened" in last[3]["content"]
+
+
+async def test_tools_are_loaded_by_category():
+    class Box:
+        calls: list = []
+
+        async def load(self):
+            names = ["stack_query", *(f"plex_t{i}" for i in range(20)), *(f"qbit_t{i}" for i in range(10))]
+            return [ToolSpec(n, "d", {"type": "object", "properties": {}}) for n in names], ""
+
+        async def call(self, name, args, first_image=1):
+            self.calls = [*self.calls, name]
+            return ToolResult(True, "ok")
+
+    box, conv = Box(), Conversation()
+    llm = FakeLLM(calls(call("bot_load_tools", {"categories": ["plex", "nope"]})), calls(call("plex_t1", {})),
+                  calls(call("qbit_t2", {})), say("ok"), say("again"))
+    agent = Agent(llm, box, ZoneInfo("UTC"))
+    await agent.run(conv, "go", [], FakeUI())
+    await agent.run(conv, "again", [], FakeUI())
+    sent = [[t["function"]["name"] for t in r["tools"]] for r in llm.requests]
+    assert sent[0] == ["stack_query", "bot_load_tools"] and "qbit_t9" in str(llm.requests[0]["tools"])
+    assert sent[1] == sent[0] + [f"plex_t{i}" for i in range(20)]  # appended: the cached beginning does not move
+    assert sent[3] == sent[4] == sent[1] + [f"qbit_t{i}" for i in range(10)]  # kept for the next messages
+    assert box.calls == ["plex_t1", "qbit_t2"] and "Unknown: nope" in conv.messages[2]["content"]

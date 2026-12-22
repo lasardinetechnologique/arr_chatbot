@@ -11,7 +11,19 @@ from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
 from .llm import OpenRouter
-from .tools import ADVICE_PARAM, AUTONOMY_PARAM, SUMMARY_PARAM, LocalTool, Toolbox, ToolImage, ToolResult, ToolSpec, label
+from .tools import (
+    ADVICE_PARAM,
+    AUTONOMY_PARAM,
+    SUMMARY_PARAM,
+    LocalTool,
+    Toolbox,
+    ToolImage,
+    ToolResult,
+    ToolSpec,
+    by_category,
+    label,
+    loader,
+)
 
 log = logging.getLogger(__name__)
 
@@ -135,6 +147,7 @@ class UI(Protocol):
 @dataclass
 class Conversation:
     messages: list[dict[str, Any]] = field(default_factory=list)
+    loaded: list[str] = field(default_factory=list)  # tool categories
 
 
 def condense(messages: list[dict[str, Any]], limit: int = MAX_OLD_RESULT) -> None:
@@ -179,10 +192,14 @@ class Agent:
         model still knows what it has already done.
         """
         specs, instructions = await self._toolbox.load()
+        categories = by_category(specs)
+        conv.loaded[:] = [c for c in conv.loaded if c in categories]
+        if categories:
+            local_tools = [loader(categories, conv.loaded), *local_tools]
         specs = [*specs, *(t.spec for t in local_tools)]
         by_name = {s.name: s for s in specs}
         local = {t.spec.name: t for t in local_tools}
-        tools = [s.for_model(self._autonomous) for s in specs]
+        always = [s for s in specs if s.category not in categories]
         system = {"role": "system", "content": SYSTEM_PROMPT.format(
             today=datetime.now(self._tz).strftime("%A %Y-%m-%d"), tz=self._tz.key, persona=self._persona,
             instructions=instructions)}
@@ -200,6 +217,9 @@ class Agent:
             for step in range(1, MAX_STEPS + 1):
                 last = step == MAX_STEPS
                 note = [{"role": "user", "content": LAST_STEP}] if last else []
+                # In loading order: what was already there, and cached, does not move
+                available = always + [s for c in conv.loaded for s in specs if s.category == c]
+                tools = [s.for_model(self._autonomous) for s in available]
                 message = await self._llm.complete([system, *conv.messages, *note], tools, allow_tools=not last)
                 calls = message.get("tool_calls") or []
                 if last and calls:
@@ -212,6 +232,9 @@ class Agent:
                 answered = 0
                 prepared: list[_Call] = []
                 try:
+                    for name in (c["function"]["name"] for c in calls):
+                        if name in by_name and (category := by_name[name].category) in categories and category not in conv.loaded:
+                            conv.loaded.append(category)  # called from the listing: fine if the arguments are right
                     for raw in calls:
                         prepared.append(await self._prepare(raw, by_name, ui))
                     for call in prepared:

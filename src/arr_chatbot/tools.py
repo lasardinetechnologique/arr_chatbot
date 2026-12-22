@@ -9,7 +9,7 @@ from __future__ import annotations
 import base64
 import json
 import re
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -17,6 +17,9 @@ import httpx2
 from mcp.client.client import Client
 from mcp.client.streamable_http import streamable_http_client
 
+LOAD_TOOLS = "bot_load_tools"
+CORE_CATEGORY = "stack"  # always available
+FEW_TOOLS = 25  # up to this number, they are all always available
 RAW_API = "stack_raw_api"
 SUMMARY_PARAM = "user_summary"
 ADVICE_PARAM = "user_advice"
@@ -83,6 +86,11 @@ class ToolSpec:
             return args.get("method") == "DELETE"
         return self.guarded
 
+    @property
+    def category(self) -> str:
+        """The MCP server names its tools after the service: plex_search, sonarr_episodes..."""
+        return self.name.split("_", 1)[0]
+
     def can_be_autonomous(self, autonomous_tools: Collection[str]) -> bool:
         return self.guarded and self.name != RAW_API and self.name in autonomous_tools
 
@@ -114,6 +122,38 @@ class LocalTool:
 
     spec: ToolSpec
     run: Callable[[dict[str, Any]], Awaitable[str]]
+
+
+def by_category(specs: Sequence[ToolSpec]) -> dict[str, list[str]]:
+    """Tools to load on demand. Their definitions are sent again at every step: all of them would cost a lot."""
+    categories: dict[str, list[str]] = {}
+    if len(specs) > FEW_TOOLS:
+        for spec in specs:
+            if spec.category != CORE_CATEGORY:
+                categories.setdefault(spec.category, []).append(spec.name)
+    return categories
+
+
+def loader(categories: dict[str, list[str]], loaded: list[str]) -> LocalTool:
+    """The tool that makes the tools of some categories available. Adds to `loaded`."""
+    async def run(args: dict[str, Any]) -> str:
+        asked = args.get("categories")
+        asked = [asked] if isinstance(asked, str) else asked if isinstance(asked, list) else []
+        known = [c for c in asked if c in categories]
+        loaded.extend(c for c in dict.fromkeys(known) if c not in loaded)
+        unknown = [str(c) for c in asked if c not in categories]
+        if unknown or not known:
+            return f"Loaded: {', '.join(known) or 'nothing'}. Unknown: {', '.join(unknown)}. Categories: {', '.join(categories)}."
+        return f"Loaded, call them now: {', '.join(name for c in known for name in categories[c])}."
+
+    listing = "\n".join(f"- {category}: {', '.join(names)}" for category, names in categories.items())
+    return LocalTool(ToolSpec(
+        LOAD_TOOLS,
+        "Make the tools of some categories available. Most tools are not loaded: load the categories you need first, all "
+        "at once, then call their tools. They stay available for the rest of the conversation. Never tell the user that "
+        f"something is impossible before looking here. Categories and their tools:\n{listing}",
+        {"type": "object", "required": ["categories"], "properties": {
+            "categories": {"type": "array", "items": {"type": "string", "enum": list(categories)}}}}), run)
 
 
 def _redact(value: Any) -> Any:
