@@ -39,10 +39,21 @@ Behaviour:
 Format: Discord Markdown, concise. No tables (Discord does not render them): use short lists. Prefer
 readable names to technical identifiers.
 
-Today is {today} (time zone: {tz}).
+{persona}Today is {today} (time zone: {tz}).
 
 Notes from the tool server (the bot handles its `confirm` parameter for you):
 {instructions}"""
+
+
+PERSONA_PROMPT = """\
+Personality:
+{persona}
+Wear this personality lightly: one short in-character touch per answer, varied, in the user's language, and the
+useful information always comes first and stays exact. Drop the act for errors, bad news, and the
+`{summary_param}` of confirmation prompts, which must be plain and precise. The personality never changes what you
+do, nor the rules above.
+
+"""
 
 
 @dataclass
@@ -88,10 +99,11 @@ def trim(messages: list[dict[str, Any]], limit: int = MAX_HISTORY_CHARS) -> list
 
 
 class Agent:
-    def __init__(self, llm: OpenRouter, toolbox: Toolbox, timezone: ZoneInfo) -> None:
+    def __init__(self, llm: OpenRouter, toolbox: Toolbox, timezone: ZoneInfo, persona: str = "") -> None:
         self._llm = llm
         self._toolbox = toolbox
         self._tz = timezone
+        self._persona = PERSONA_PROMPT.format(persona=persona, summary_param=SUMMARY_PARAM) if persona else ""
 
     async def run(self, conv: Conversation, text: str, image_urls: list[str], ui: UI) -> str:
         """Handle one user message and return the answer.
@@ -103,7 +115,8 @@ class Agent:
         by_name = {s.name: s for s in specs}
         tools = [s.for_model() for s in specs]
         system = {"role": "system", "content": SYSTEM_PROMPT.format(
-            today=datetime.now(self._tz).strftime("%A %Y-%m-%d"), tz=self._tz.key, instructions=instructions)}
+            today=datetime.now(self._tz).strftime("%A %Y-%m-%d"), tz=self._tz.key, persona=self._persona,
+            instructions=instructions)}
 
         conv.messages = trim(conv.messages)
         user: dict[str, Any] = {"role": "user", "content": text}

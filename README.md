@@ -15,6 +15,8 @@ Discord channel <-> arr_chatbot --> OpenRouter (Mistral 5 Nano, high reasoning e
 - It answers every message posted in **one dedicated channel**, and ignores all the others. No mention needed.
 - Each message in the channel opens a **thread**, and each thread is a separate conversation. Continue in the thread.
 - It answers **in the language you write in**.
+- It has a light personality: by default La Sardine, the grumbling deckhand of the cartoon *La Famille Pirate*.
+  Change it with `BOT_PERSONA`.
 - Destructive actions show what will be done, with ✅ / ❌ buttons. Anyone in the channel can answer.
   After 10 minutes, or if you write a new message instead, the action is cancelled.
 - Images attached to a message can be used as Plex posters or backgrounds.
@@ -80,6 +82,7 @@ after tests pass, `staging` for the latest build of `main`, and one tag per comm
 | `MCP_URL` | `http://plex-stack-mcp:8765/mcp` | |
 | `OPENROUTER_MODEL` | `mistralai/mistral-5-nano` | Any OpenRouter model with tool calling and reasoning |
 | `OPENROUTER_REASONING_EFFORT` | `high` | `low`, `high` or `max` |
+| `BOT_PERSONA` | La Sardine | Free-text personality (`BOT_PERSONA_FILE` for a long one), or `none` for a neutral tone |
 | `TZ` | `UTC` | Used for "today", "this week"... |
 
 Every variable also accepts a `_FILE` suffix pointing to a file (Docker secrets).

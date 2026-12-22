@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from .persona import DEFAULT_PERSONA
+
 EFFORTS = ("low", "high", "max")
 
 
@@ -25,6 +27,7 @@ class Config:
     model: str = "mistralai/mistral-5-nano"
     reasoning_effort: str = "high"
     timezone: ZoneInfo = ZoneInfo("UTC")
+    persona: str = DEFAULT_PERSONA  # empty = neutral tone
 
 
 def load_config(env: Mapping[str, str] | None = None) -> Config:
@@ -56,6 +59,10 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
     except (ZoneInfoNotFoundError, ValueError) as e:
         raise ConfigError(f"TZ: unknown time zone '{tz_name}'") from e
 
+    persona = get("BOT_PERSONA", DEFAULT_PERSONA)
+    if persona.lower() == "none":
+        persona = ""
+
     return Config(
         discord_token=required["DISCORD_TOKEN"],
         channel_id=int(required["DISCORD_CHANNEL_ID"]),
@@ -66,4 +73,5 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
         model=get("OPENROUTER_MODEL", Config.model),
         reasoning_effort=effort,
         timezone=timezone,
+        persona=persona,
     )

@@ -42,7 +42,8 @@ async def check(config: Config) -> bool:
 
 async def run(config: Config) -> None:
     llm = OpenRouter(config.openrouter_api_key, config.model, config.reasoning_effort)
-    agent = Agent(llm, Toolbox.http(config.mcp_url, config.mcp_auth_token), config.timezone)
+    agent = Agent(llm, Toolbox.http(config.mcp_url, config.mcp_auth_token), config.timezone,
+                  config.persona)
     try:
         async with ChatBot(agent, config.channel_id) as bot:
             await bot.start(config.discord_token)

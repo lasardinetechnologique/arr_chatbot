@@ -123,6 +123,15 @@ def test_config_errors(change):
         load_config({**ENV, **change})
 
 
+async def test_persona():
+    assert "Sardine" in load_config(ENV).persona and load_config({**ENV, "BOT_PERSONA": "none"}).persona == ""
+    for persona in ("A {polite} robot.", ""):
+        llm = FakeLLM(say("ok"))
+        await Agent(llm, Stack().toolbox(), ZoneInfo("UTC"), persona).run(Conversation(), "hi", [], FakeUI())
+        system = llm.requests[0]["messages"][0]["content"]
+        assert ("Personality:" in system) is bool(persona) and persona in system
+
+
 # ------------------------------------------------------------------- agent
 
 async def test_tool_round_trip():
