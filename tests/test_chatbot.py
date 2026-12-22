@@ -615,3 +615,14 @@ async def test_startup_wiring(monkeypatch, tmp_path):
     monkeypatch.setattr(ChatBot, "start", start)
     await main.run(load_config({**ENV, "BOT_PERSONA": "A cook.", "DATA_DIR": str(tmp_path)}))
     assert started == [(ENV["DISCORD_TOKEN"], {"arr_import_files"}, True)]
+
+
+async def test_old_results_are_condensed():
+    llm = FakeLLM({**calls(call("radarr_lookup", {"term": "x" * 9000})), "reasoning_details": [1]}, say("ok"), say("ok"))
+    conv, agent = Conversation(), make_agent(llm, Stack())
+    await agent.run(conv, "one", [], FakeUI())
+    assert "reasoning_details" in str(llm.requests[1]["messages"])  # needed within the turn
+    conv.messages[2]["content"] = "y" * 9000
+    await agent.run(conv, "two", [], FakeUI())
+    last = llm.requests[-1]["messages"]
+    assert "reasoning_details" not in str(last) and len(last[3]["content"]) < 2200 and "shortened" in last[3]["content"]

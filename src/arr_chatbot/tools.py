@@ -24,8 +24,7 @@ AUTONOMY_PARAM = "user_autonomy"
 MAX_RESULT_CHARS = 30_000
 REDACTED = "[redacted]"
 _SECRET_KEY = re.compile(r"api_?key|password|passkey|secret|token|cookie", re.IGNORECASE)
-_GUARD_NOTE = (" The bot itself asks the user to confirm with a button: call this tool directly, "
-               "do not ask for confirmation in text.")
+_GUARD_NOTE = " (Needs a confirmation: see your instructions.)"
 
 
 class ToolsUnavailable(Exception):
@@ -91,21 +90,9 @@ class ToolSpec:
         schema, description = self.schema, self.description
         if self.guarded:
             props = {k: v for k, v in schema.get("properties", {}).items() if k != "confirm"}
-            props[SUMMARY_PARAM] = {
-                "type": "string",
-                "description": "One short sentence shown on the confirmation prompt: exactly what will be done and to "
-                               "what (title and year, not IDs or file names). "
-                               "In the user's language. Not needed for read-only calls.",
-            }
-            props[ADVICE_PARAM] = {
-                "type": "string",
-                "description": "Shown below it, two to four short plain sentences, in this order. 1. Only if this fixes a "
-                               "problem: why it is stuck, as reported by the services, put in everyday words; if you do not "
-                               "know the exact reason, say so, never make one up. 2. What this changes in "
-                               "practice: what is gained, replaced or lost for good. 3. Your honest opinion and its "
-                               "reason, based on what you checked: recommended, to be avoided, or doubtful. No jargon, no IDs. "
-                               "In the user's language. Not needed for read-only calls.",
-            }
+            # Explained once in the system prompt: repeated for each tool, these texts would cost thousands of tokens per step
+            props[SUMMARY_PARAM] = {"type": "string"}
+            props[ADVICE_PARAM] = {"type": "string"}
             if self.can_be_autonomous(autonomous_tools):
                 props[AUTONOMY_PARAM] = {
                     "type": "boolean",

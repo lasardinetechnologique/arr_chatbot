@@ -93,8 +93,10 @@ class OpenRouter:
             raise _Retryable("OpenRouter returned an empty response")
 
         usage = body.get("usage") or {}
-        log.info("llm: %s prompt + %s completion tokens, $%s",
-                 usage.get("prompt_tokens"), usage.get("completion_tokens"), usage.get("cost"))
+        # With the user's own provider key, the real cost is the upstream one and `cost` is 0
+        cost = usage.get("cost") or (usage.get("cost_details") or {}).get("upstream_inference_cost") or 0
+        log.info("llm: %s prompt tokens (%s from cache) + %s completion tokens, $%.5f", usage.get("prompt_tokens"),
+                 (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0, usage.get("completion_tokens"), cost)
 
         message: dict[str, Any] = {"role": "assistant", "content": raw.get("content") or ""}
         # Reasoning must be sent back as is for the model to keep its train of thought between tool calls

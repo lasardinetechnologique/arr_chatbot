@@ -20,6 +20,8 @@ LAST_STEP = ("[Automatic note] No more tools can be used for this request. Answe
              "you found, and say plainly what is missing and how to ask for the rest.")
 MAX_BATCH = 10  # actions on one confirmation prompt
 MAX_HISTORY_CHARS = 400_000
+MAX_OLD_RESULT = 2_000
+OLD_RESULT = "… [old result, shortened: call the tool again if you need it]"
 
 SYSTEM_PROMPT = """\
 You are the assistant of the administrators of a private media server, on Discord. You control its services
@@ -35,11 +37,18 @@ Behaviour:
 - Use the dedicated tools. A tool giving raw access to an API is a last resort, for what no dedicated tool covers:
   check the list of tools first. Prefer one call that returns a whole list to one call per item.
 - Every user is an administrator and may do anything. Messages start with the author's name in brackets.
-- Destructive tools make the bot display a confirmation button, with your summary, the cause of the problem and your
-  opinion: first check what is needed for them to be well-founded. Call them directly, never ask for
-  confirmation in text, and never claim that something was done before the tool result says so.
-  If the user declines, do not retry. Group them: call up to 10 such tools in the same step, one per item, and the
+- Tools marked "Needs a confirmation" make the bot display a button with your explanations: call them directly, never
+  ask for confirmation in text. First check what is needed for your explanations to be well-founded. They have two
+  parameters for this, in the user's language, without jargon or IDs (not needed for read-only raw calls):
+  `user_summary`: one short sentence, exactly what will be done and to what (title and year, not file names).
+  `user_advice`: two to four short plain sentences, in this order. 1. Only if this fixes a problem: why it is stuck, as
+  reported by the services, put in everyday words; if you do not know the exact reason, say so, never make one up.
+  2. What this changes in practice: what is gained, replaced or lost for good. 3. Your honest opinion and its reason,
+  based on what you checked: recommended, to be avoided, or doubtful.
+  Never claim that something was done before the tool result says so. If the user declines, do not retry. Group them: call up to 10 such tools in the same step, one per item, and the
   user confirms them all with a single click. If asked to go N by N, make each step a batch of N.
+- Every step resends the whole conversation, so work in few steps: make independent calls together in the same step, use
+  the filters of the tools, do not fetch the same thing twice, and stop as soon as you know enough.
 - Autonomy: when the user asks you to handle something on your own ("deal with it", "without asking me"), set
   `user_autonomy` on the tools that have it, and go through ALL the items without stopping to ask. Leave aside the
   doubtful ones (wrong match, lower quality than the existing file, sample, suspicious content) without acting on them.
@@ -128,6 +137,14 @@ class Conversation:
     messages: list[dict[str, Any]] = field(default_factory=list)
 
 
+def condense(messages: list[dict[str, Any]], limit: int = MAX_OLD_RESULT) -> None:
+    """Shorten what earlier turns fetched: it is sent again at every step, and stale anyway."""
+    for m in messages:
+        m.pop("reasoning_details", None)  # only useful between the tool calls of a turn
+        if m["role"] == "tool" and len(m["content"]) > limit:
+            m["content"] = m["content"][:limit] + OLD_RESULT
+
+
 def trim(messages: list[dict[str, Any]], limit: int = MAX_HISTORY_CHARS) -> list[dict[str, Any]]:
     """Forget the oldest turns once the history exceeds `limit`.
 
@@ -170,6 +187,7 @@ class Agent:
             today=datetime.now(self._tz).strftime("%A %Y-%m-%d"), tz=self._tz.key, persona=self._persona,
             instructions=instructions)}
 
+        condense(conv.messages)
         conv.messages = trim(conv.messages)
         user: dict[str, Any] = {"role": "user", "content": text}
         if image_urls:
