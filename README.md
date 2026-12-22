@@ -19,6 +19,8 @@ Discord channel <-> arr_chatbot --> OpenRouter (Mistral 5 Nano, high reasoning e
 - Before a destructive action, the bot explains in plain words what is wrong, what the action changes and what it thinks of it, with ✅ / ❌ buttons, and 🔍
   for the full details. Raw JSON is never shown. Several actions of the same kind
   are confirmed together. Anyone in the channel can answer.
+- Ask it to work on its own ("fix the blocked imports without asking me") and it imports what is safe without any prompt, leaves the
+  doubtful files aside and reports. An import that would replace an existing file still asks, and so do all deletions.
   After 10 minutes, or if you write a new message instead, the action is cancelled.
 - **It follows up by itself.** When something takes time (a download...), it checks again silently, after 5 minutes then less and
   less often up to once an hour, for 7 days at most. Once it is done, it finishes the job and reports in the thread. Ask "what are you
@@ -88,6 +90,7 @@ after tests pass, `staging` for the latest build of `main`, and one tag per comm
 | `OPENROUTER_MODEL` | `mistralai/mistral-5-nano` | Any OpenRouter model with tool calling and reasoning |
 | `OPENROUTER_REASONING_EFFORT` | `high` | `low`, `high` or `max` |
 | `BOT_PERSONA` | empty | Free-text personality (`BOT_PERSONA_FILE` for a long one). Empty: neutral tone |
+| `AUTONOMOUS_TOOLS` | `arr_import_files` | Comma-separated tools that may skip the confirmation when you ask the bot to work on its own. `none`: always ask |
 | `DATA_DIR` | `/data` | Where active follow-ups are saved. Not writable: they are lost on restart |
 | `TZ` | `UTC` | Used for "today", "this week"... |
 

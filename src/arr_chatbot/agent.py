@@ -4,18 +4,20 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
 from .llm import OpenRouter
-from .tools import ADVICE_PARAM, SUMMARY_PARAM, LocalTool, Toolbox, ToolImage, ToolResult, ToolSpec, label
+from .tools import ADVICE_PARAM, AUTONOMY_PARAM, SUMMARY_PARAM, LocalTool, Toolbox, ToolImage, ToolResult, ToolSpec, label
 
 log = logging.getLogger(__name__)
 
 MAX_STEPS = 25
+LAST_STEP = ("[Automatic note] No more tools can be used for this request. Answer the user now, in their language, with what "
+             "you found, and say plainly what is missing and how to ask for the rest.")
 MAX_BATCH = 10  # actions on one confirmation prompt
 MAX_HISTORY_CHARS = 400_000
 
@@ -38,6 +40,11 @@ Behaviour:
   confirmation in text, and never claim that something was done before the tool result says so.
   If the user declines, do not retry. Group them: call up to 10 such tools in the same step, one per item, and the
   user confirms them all with a single click. If asked to go N by N, make each step a batch of N.
+- Autonomy: when the user asks you to handle something on your own ("deal with it", "without asking me"), set
+  `user_autonomy` on the tools that have it, and go through ALL the items without stopping to ask. Leave aside the
+  doubtful ones (wrong match, lower quality than the existing file, sample, suspicious content) without acting on them.
+  End with a report: what was done, what was left aside and why. The other destructive tools still need a confirmation:
+  suggest these actions in the report rather than calling them.
 - Text you publish in a service (comment on an issue, reply to a request...) is read by an ordinary viewer who only
   wants to watch something, not by the administrators. Write it as a funny friend would text them, in the language
   they used, informally ("tu" in French): one or two short sentences, with a joke about the title or the problem.
@@ -103,6 +110,7 @@ class _Call:
     args: dict[str, Any] = field(default_factory=dict)
     request: ConfirmationRequest | None = None
     note: str = ""
+    autonomous: bool = False
     result: ToolResult | None = None  # set early when the call must not be executed
 
 
@@ -138,10 +146,12 @@ def trim(messages: list[dict[str, Any]], limit: int = MAX_HISTORY_CHARS) -> list
 
 
 class Agent:
-    def __init__(self, llm: OpenRouter, toolbox: Toolbox, timezone: ZoneInfo, persona: str = "") -> None:
+    def __init__(self, llm: OpenRouter, toolbox: Toolbox, timezone: ZoneInfo, persona: str = "",
+                 autonomous_tools: Collection[str] = ()) -> None:
         self._llm = llm
         self._toolbox = toolbox
         self._tz = timezone
+        self._autonomous = autonomous_tools
         self._persona = PERSONA_PROMPT.format(persona=persona) if persona else ""
 
     async def run(self, conv: Conversation, text: str, image_urls: list[str], ui: UI,
@@ -155,7 +165,7 @@ class Agent:
         specs = [*specs, *(t.spec for t in local_tools)]
         by_name = {s.name: s for s in specs}
         local = {t.spec.name: t for t in local_tools}
-        tools = [s.for_model() for s in specs]
+        tools = [s.for_model(self._autonomous) for s in specs]
         system = {"role": "system", "content": SYSTEM_PROMPT.format(
             today=datetime.now(self._tz).strftime("%A %Y-%m-%d"), tz=self._tz.key, persona=self._persona,
             instructions=instructions)}
@@ -170,9 +180,11 @@ class Agent:
         with_images: list[tuple[dict[str, Any], str]] = []
         try:
             for step in range(1, MAX_STEPS + 1):
-                message = await self._llm.complete([system, *conv.messages], tools, allow_tools=step < MAX_STEPS)
+                last = step == MAX_STEPS
+                note = [{"role": "user", "content": LAST_STEP}] if last else []
+                message = await self._llm.complete([system, *conv.messages, *note], tools, allow_tools=not last)
                 calls = message.get("tool_calls") or []
-                if step == MAX_STEPS and calls:
+                if last and calls:
                     return "⚠️ Too many steps for a single request, stopping here."
                 conv.messages.append(message)
                 if not calls:
@@ -180,8 +192,13 @@ class Agent:
                         await ui.show(images)
                     return message["content"]
                 answered = 0
+                prepared: list[_Call] = []
                 try:
-                    prepared = [await self._prepare(call, by_name, ui) for call in calls]
+                    for raw in calls:
+                        prepared.append(await self._prepare(raw, by_name, ui))
+                    for call in prepared:
+                        if call.autonomous:  # must not wait for the answer to the prompt of another action
+                            call.result = await self._execute(call, local, ui, len(images) + 1)
                     await self._confirm(prepared, ui)
                     for call in prepared:
                         result = call.result or await self._execute(call, local, ui, len(images) + 1)
@@ -195,8 +212,9 @@ class Agent:
                         answered += 1
                 except BaseException:
                     # Keep the history valid: every tool call must have a result
-                    for c in calls[answered:]:
-                        conv.messages.append(_tool_message(c["id"], "Interrupted: the outcome is unknown."))
+                    for i, c in enumerate(calls[answered:], answered):
+                        known = prepared[i].result if i < len(prepared) else None
+                        conv.messages.append(_tool_message(c["id"], known.text if known else "Interrupted: the outcome is unknown."))
                     raise
             raise AssertionError("unreachable")
         finally:
@@ -224,10 +242,12 @@ class Agent:
         call.args = args
 
         summary = advice = ""
+        autonomous = False
         if call.spec.guarded:
             args.pop("confirm", None)
             summary = str(args.pop(SUMMARY_PARAM, "") or "").strip()
             advice = str(args.pop(ADVICE_PARAM, "") or "").strip()
+            autonomous = args.pop(AUTONOMY_PARAM, False) is True and call.spec.can_be_autonomous(self._autonomous)
         if not call.spec.needs_confirmation(args):
             return call
         if not summary or not advice:
@@ -239,9 +259,15 @@ class Agent:
             await ui.progress(name)
             dry_run = await self._toolbox.call(name, args)
             if not dry_run.ok:
+                log.info("tool %s: preview refused", label(name, args))
                 call.result = ToolResult(False, f"Error: {dry_run.text}")
                 return call
             preview = dry_run.text
+        if autonomous and preview is not None and not _replaces_something(preview):
+            log.info("tool %s: without confirmation, as asked by the user", label(name, args))
+            call.args = {**args, "confirm": True}
+            call.autonomous = True
+            return call
         call.request = ConfirmationRequest(name, args, summary, preview, advice)
         return call
 
@@ -268,6 +294,18 @@ class Agent:
         result = await self._toolbox.call(name, call.args, first_image)
         log.info("tool %s: %s", label(name, call.args), "ok" if result.ok else "error")
         return ToolResult(result.ok, f"{call.note}{'' if result.ok else 'Error: '}{result.text}", result.images)
+
+
+def _replaces_something(preview: str) -> bool:
+    """Whether the server's dry run announces that existing files will be lost. When in doubt, yes."""
+    def search(value: Any) -> bool:
+        if isinstance(value, dict):
+            return any((v is not False and v is not None and "replace" in str(k).lower()) or search(v) for k, v in value.items())
+        return isinstance(value, list) and any(search(v) for v in value)
+    try:
+        return search(json.loads(preview))
+    except ValueError:
+        return True
 
 
 def _tool_message(call_id: str, content: str) -> dict[str, Any]:

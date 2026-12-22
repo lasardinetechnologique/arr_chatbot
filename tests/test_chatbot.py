@@ -19,7 +19,7 @@ from arr_chatbot.bot import ChatBot, _readable, ConfirmView, Session, confirmati
 from arr_chatbot.config import ConfigError, load_config
 from arr_chatbot.followups import LIFETIME, MAX_DELAY, FollowUps
 from arr_chatbot.llm import LLMError, OpenRouter
-from arr_chatbot.tools import REDACTED, Toolbox, label
+from arr_chatbot.tools import REDACTED, Toolbox, ToolResult, ToolSpec, label
 
 ENV = {"DISCORD_TOKEN": "d", "DISCORD_CHANNEL_ID": "42", "OPENROUTER_API_KEY": "o", "MCP_AUTH_TOKEN": "k1,k2"}
 
@@ -135,6 +135,12 @@ def test_config_errors(change):
         load_config({**ENV, **change})
 
 
+def test_autonomous_tools_config():
+    assert load_config(ENV).autonomous_tools == {"arr_import_files"}
+    assert load_config({**ENV, "AUTONOMOUS_TOOLS": "a, b"}).autonomous_tools == {"a", "b"}
+    assert not load_config({**ENV, "AUTONOMOUS_TOOLS": "none"}).autonomous_tools
+
+
 async def test_persona():
     assert load_config(ENV).persona == "" and load_config({**ENV, "BOT_PERSONA": "A cook."}).persona == "A cook."
     for persona in ("A {polite} robot.", ""):
@@ -233,6 +239,7 @@ async def test_step_limit():
     llm = FakeLLM(*[calls(call("radarr_lookup", {"term": "x"})) for _ in range(24)], say("bilan"))
     assert await make_agent(llm, Stack()).run(Conversation(), "go", [], FakeUI()) == "bilan"
     assert [r["allow"] for r in llm.requests] == [True] * 24 + [False]
+    assert "No more tools" in llm.requests[-1]["messages"][-1]["content"]
 
 
 async def test_images_are_only_sent_during_their_turn():
@@ -415,6 +422,48 @@ async def test_actions_of_a_step_are_confirmed_together():
     await make_agent(llm, stack).run(conv, "go", [], ui)
     assert ui.batches == [10, 2] and stack.executed == [("delete", i) for i in range(12)] + [("lookup", "x")]
     assert [m["tool_call_id"] for m in conv.messages if m["role"] == "tool"] == [*(f"c{i}" for i in range(12)), "z"]
+
+
+@pytest.mark.parametrize(("allowed", "flag", "preview", "prompts"), [
+    (True, True, '{"details": {"files": [{"replaces_existing_file": false}]}}', 0),
+    (True, True, '{"details": {"files": [{"replaces_existing_file": false}, {"replaces_existing_file": true}]}}', 1),
+    (True, True, "not json", 1), (True, False, "{}", 1), (True, "yes", "{}", 1), (False, True, "{}", 1)])
+async def test_autonomy(allowed, flag, preview, prompts):
+    class Box:
+        calls: list = []
+
+        async def load(self):
+            return [ToolSpec("imp", "d", {"type": "object", "properties": {"confirm": {"type": "boolean"}}})], ""
+
+        async def call(self, name, args, first_image=1):
+            self.calls = [*self.calls, args]
+            return ToolResult(True, "done" if args.get("confirm") else preview)
+
+    box, ui = Box(), FakeUI()
+    llm = FakeLLM(calls(call("imp", {"user_summary": "s", "user_advice": "a", "user_autonomy": flag})), say("ok"))
+    agent = Agent(llm, box, ZoneInfo("UTC"), autonomous_tools={"imp"} if allowed else ())
+    await agent.run(Conversation(), "go", [], ui)
+    assert len(ui.requests) == prompts and box.calls == [{}, {"confirm": True}]
+    assert ("user_autonomy" in str(llm.requests[0]["tools"])) is allowed
+
+
+async def test_autonomous_actions_do_not_wait_for_other_prompts():
+    stack = Stack()
+    spec_name = "radarr_delete_movie"
+
+    class UI(FakeUI):
+        async def confirm(self, requests):
+            assert stack.executed == [("delete", 2)]
+            raise asyncio.CancelledError
+
+    args = {"user_summary": "s", "user_advice": "a"}
+    llm = FakeLLM(calls(call(spec_name, {"movie_id": 1, **args}, "c1"),
+                        call(spec_name, {"movie_id": 2, "user_autonomy": True, **args}, "c2")))
+    conv = Conversation()
+    with pytest.raises(asyncio.CancelledError):
+        await Agent(llm, stack.toolbox(), ZoneInfo("UTC"), autonomous_tools={spec_name}).run(conv, "go", [], UI())
+    results = {m["tool_call_id"]: m["content"] for m in conv.messages if m["role"] == "tool"}
+    assert "unknown" in results["c1"] and "unknown" not in results["c2"]
 
 
 async def test_summary_is_mandatory():

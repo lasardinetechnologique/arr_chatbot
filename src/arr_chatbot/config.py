@@ -26,6 +26,7 @@ class Config:
     reasoning_effort: str = "high"
     timezone: ZoneInfo = ZoneInfo("UTC")
     persona: str = ""  # empty = neutral tone
+    autonomous_tools: frozenset[str] = frozenset({"arr_import_files"})
     data_dir: Path = Path("/data")
 
 
@@ -69,5 +70,7 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
         reasoning_effort=effort,
         timezone=timezone,
         persona=get("BOT_PERSONA"),
+        autonomous_tools=frozenset(t.strip() for t in get("AUTONOMOUS_TOOLS", ",".join(Config.autonomous_tools)).split(",")
+                                   if t.strip() and t.strip().lower() != "none"),
         data_dir=Path(get("DATA_DIR", str(Config.data_dir))),
     )
