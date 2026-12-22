@@ -18,6 +18,7 @@ Discord channel <-> arr_chatbot --> OpenRouter (Mistral 5 Nano, high reasoning e
 - You can give it a personality with `BOT_PERSONA`. It only changes the tone, never what the bot does.
 - Destructive actions show what will be done, with ✅ / ❌ buttons. Anyone in the channel can answer.
   After 10 minutes, or if you write a new message instead, the action is cancelled.
+- Images returned by the tools (posters to choose from...) are shown to the model and posted with the answer.
 - Images attached to a message can be used as Plex posters or backgrounds.
 
 > [!WARNING]
@@ -101,6 +102,16 @@ Every variable also accepts a `_FILE` suffix pointing to a file (Docker secrets)
 
 Conversations live in memory. After a restart, the bot rebuilds them from the thread's messages, without the details of
 earlier tool results. A confirmation prompt left open by a restart no longer works, and nothing is executed.
+
+## Logs
+
+```bash
+docker compose logs -f arr-chatbot
+docker compose logs --since 1h arr-chatbot | grep -oE "stack_raw_api .*" | sort | uniq -c | sort -rn
+```
+
+Each tool call is logged with its outcome, never its parameters. The second command lists the raw API routes used most:
+good candidates for a dedicated tool in the MCP server.
 
 ## Development
 

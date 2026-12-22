@@ -6,6 +6,7 @@ guarded tool only runs once a human has clicked the confirmation button.
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 from collections.abc import Callable
@@ -27,6 +28,36 @@ _GUARD_NOTE = (" The bot itself asks the user to confirm with a button: call thi
 
 class ToolsUnavailable(Exception):
     pass
+
+
+@dataclass(frozen=True)
+class ToolImage:
+    number: int  # as in the "[image N]" marker left in the text
+    data: bytes
+    mime: str
+
+    @property
+    def filename(self) -> str:
+        return f"image-{self.number}.{self.mime.removeprefix('image/').split('+')[0]}"
+
+    def for_model(self) -> dict[str, Any]:
+        url = f"data:{self.mime};base64,{base64.b64encode(self.data).decode()}"
+        return {"type": "image_url", "image_url": {"url": url}}
+
+
+@dataclass(frozen=True)
+class ToolResult:
+    ok: bool
+    text: str
+    images: tuple[ToolImage, ...] = ()
+
+
+def label(name: str, args: dict[str, Any]) -> str:
+    """Tool name for the logs, with the route of raw calls (never their parameters, which may be sensitive)."""
+    if name != RAW_API:
+        return name
+    route = str(args.get("path", "")).split("?")[0]
+    return f"{name} {args.get('method')} {args.get('instance')} {route}"
 
 
 @dataclass(frozen=True)
@@ -119,21 +150,29 @@ class Toolbox:
             raise ToolsUnavailable(f"MCP server unavailable: {_root_cause(e)} (check that it is running, "
                                    "MCP_AUTH_TOKEN, and that its MCP_ALLOWED_HOSTS includes the host:port of MCP_URL)") from e
 
-    async def call(self, name: str, args: dict[str, Any]) -> tuple[bool, str]:
-        """Return (ok, text). Never raises: failures are reported to the model as text."""
+    async def call(self, name: str, args: dict[str, Any], first_image: int = 1) -> ToolResult:
+        """Never raises: failures are reported to the model as text. Images are numbered from `first_image`."""
         if name == RAW_API and REDACTED in json.dumps(args, ensure_ascii=False):
-            return False, (f"Refused: the request contains the placeholder {REDACTED}, which would overwrite a "
-                           "real credential. Tell the user to make this change in the service's own interface.")
+            return ToolResult(False, f"Refused: the request contains the placeholder {REDACTED}, which would overwrite a "
+                              "real credential. Tell the user to make this change in the service's own interface.")
         try:
             async with self._connect() as client:
                 result = await client.call_tool(name, args)
         except Exception as e:
-            return False, (f"MCP call failed: {_root_cause(e)}. The action may or may not have been applied: "
-                           "check the current state before retrying.")
-        text = "\n".join(c.text for c in result.content if c.type == "text") or "(empty result)"
+            return ToolResult(False, f"MCP call failed: {_root_cause(e)}. The action may or may not have been applied: "
+                              "check the current state before retrying.")
+        lines: list[str] = []
+        images: list[ToolImage] = []
+        for c in result.content:
+            if c.type == "text":
+                lines.append(c.text)
+            elif c.type == "image":
+                images.append(ToolImage(first_image + len(images), base64.b64decode(c.data), c.mime_type))
+                lines.append(f"[image {images[-1].number}]")
+        text = "\n".join(lines) or "(empty result)"
         if name == RAW_API:
             text = redact_json(text)
-        return not result.is_error, truncate(text)
+        return ToolResult(not result.is_error, truncate(text), tuple(images))
 
 
 class _HttpSession:

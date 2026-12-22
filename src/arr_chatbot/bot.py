@@ -15,7 +15,7 @@ from discord.ext import tasks
 
 from .agent import Agent, ConfirmationRequest, Conversation, Decision
 from .llm import LLMError
-from .tools import ToolsUnavailable
+from .tools import ToolImage, ToolsUnavailable
 
 log = logging.getLogger(__name__)
 
@@ -23,6 +23,7 @@ HEALTH_FILE = Path("/tmp/arr-chatbot.healthy")
 CONFIRM_TIMEOUT = 600
 MESSAGE_LIMIT = 2000
 MAX_SESSIONS = 50
+MAX_FILES = 10  # per Discord message
 WARNING = "⚠️"
 USER_MESSAGES = (discord.MessageType.default, discord.MessageType.reply)
 
@@ -152,6 +153,10 @@ class ThreadUI:
         self._thread = thread
         self._session = session
         self._status: discord.Message | None = None
+        self.images: list[ToolImage] = []
+
+    async def show(self, images: list[ToolImage]) -> None:
+        self.images = images[-MAX_FILES:]
 
     async def progress(self, tool: str) -> None:
         # Cosmetic: a failure here must not interrupt the work
@@ -282,6 +287,11 @@ class ChatBot(discord.Client):
         await ui.clear()
         for chunk in split_message(answer):
             await thread.send(chunk)
+        if ui.images:
+            try:
+                await thread.send(files=[discord.File(io.BytesIO(i.data), filename=i.filename) for i in ui.images])
+            except discord.HTTPException as e:
+                log.warning("cannot send the images: %s", e)
 
     async def _rebuild(self, thread: discord.Thread, current: discord.Message) -> list[dict[str, Any]]:
         """Recover the conversation from Discord after a restart (texts only, not the tool results)."""

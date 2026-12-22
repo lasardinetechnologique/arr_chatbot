@@ -12,13 +12,13 @@ import discord
 import httpx
 import pytest
 from mcp.client.client import Client
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Image, MCPServer
 
 from arr_chatbot.agent import Agent, Conversation, Decision, trim
 from arr_chatbot.bot import ChatBot, ConfirmView, Session, confirmation_view, split_message
 from arr_chatbot.config import ConfigError, load_config
 from arr_chatbot.llm import LLMError, OpenRouter
-from arr_chatbot.tools import REDACTED, Toolbox
+from arr_chatbot.tools import REDACTED, Toolbox, label
 
 ENV = {"DISCORD_TOKEN": "d", "DISCORD_CHANNEL_ID": "42", "OPENROUTER_API_KEY": "o", "MCP_AUTH_TOKEN": "k1,k2"}
 
@@ -43,6 +43,11 @@ class Stack:
                 return json.dumps({"dry_run": True, "details": {"title": "Dune"}})
             self.executed.append(("delete", movie_id))
             return json.dumps({"deleted": movie_id})
+
+        @self.mcp.tool(structured_output=False)
+        async def view_posters() -> list[Any]:
+            """See posters."""
+            return ["key=a", Image(data=b"AAA", format="jpeg"), "key=b", Image(data=b"BBB", format="png")]
 
         @self.mcp.tool()
         async def stack_raw_api(instance: str, method: str, path: str, json_body: Any = None,
@@ -75,6 +80,10 @@ class FakeUI:
         self.approve = approve
         self.requests: list = []
         self.steps: list[str] = []
+        self.images: list = []
+
+    async def show(self, images: list) -> None:
+        self.images = images
 
     async def progress(self, tool: str) -> None:
         self.steps.append(tool)
@@ -179,11 +188,11 @@ async def test_raw_api_writes_need_a_human(method, asks):
 async def test_raw_api_credentials_are_masked_and_never_written_back():
     stack = Stack()
     box = stack.toolbox()
-    ok, text = await box.call("stack_raw_api", {"instance": "r", "method": "GET", "path": "/x"})
-    assert ok and "s3cret" not in text and "hunter2" not in text and '"port":1' in text
-    ok, text = await box.call("stack_raw_api", {"instance": "r", "method": "PUT", "path": "/x",
-                                                "json_body": {"apiKey": REDACTED}})
-    assert not ok and stack.executed == [("GET", "/x")]
+    text = (await box.call("stack_raw_api", {"instance": "r", "method": "GET", "path": "/x"})).text
+    assert "s3cret" not in text and "hunter2" not in text and '"port":1' in text
+    refused = await box.call("stack_raw_api", {"instance": "r", "method": "PUT", "path": "/x",
+                                               "json_body": {"apiKey": REDACTED}})
+    assert not refused.ok and stack.executed == [("GET", "/x")]
 
 
 async def test_bad_calls_are_reported_to_the_model():
@@ -227,6 +236,31 @@ async def test_images_are_only_sent_during_their_turn():
     await make_agent(llm, Stack()).run(conv, "poster", ["https://cdn/x.png"], FakeUI())
     assert llm.requests[0]["messages"][1]["content"][1]["image_url"]["url"] == "https://cdn/x.png"
     assert conv.messages[0]["content"] == "poster"
+
+
+async def test_tool_images_reach_the_model_and_the_user():
+    llm = FakeLLM(calls(call("view_posters", {}), call("view_posters", {}, "c2")), say("la 2"))
+    ui, conv = FakeUI(), Conversation()
+    await make_agent(llm, Stack()).run(conv, "affiches", [], ui)
+    first, second = llm.requests[1]["messages"][-2:]
+    assert first["content"][0]["text"] == "key=a\n[image 1]\nkey=b\n[image 2]"
+    assert first["content"][2]["image_url"]["url"] == "data:image/png;base64,QkJC"
+    assert "[image 3]" in second["content"][0]["text"]
+    assert [i.filename for i in ui.images] == ["image-1.jpeg", "image-2.png", "image-3.jpeg", "image-4.png"]
+    assert conv.messages[2]["content"] == first["content"][0]["text"]  # images are dropped after the turn
+
+
+async def test_images_are_posted_with_the_answer():
+    thread = FakeThread()
+    bot = ChatBot(make_agent(FakeLLM(calls(call("view_posters", {})), say("la 2")), Stack()), 42)
+    await bot._handle(fake_message("affiches"), thread)
+    assert thread.sent[-2] == "la 2" and [f.filename for f in thread.sent[-1]["files"]] == ["image-1.jpeg", "image-2.png"]
+
+
+def test_raw_calls_are_logged_without_parameters():
+    args = {"instance": "radarr", "method": "GET", "path": "/queue?apikey=secret", "json_body": "x"}
+    assert label("stack_raw_api", args) == "stack_raw_api GET radarr /queue"
+    assert label("arr_queue", {"instance": "radarr"}) == "arr_queue"
 
 
 def test_trim_cuts_on_a_user_message():
