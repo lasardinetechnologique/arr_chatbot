@@ -124,7 +124,7 @@ def test_config_errors(change):
 
 
 async def test_persona():
-    assert "Sardine" in load_config(ENV).persona and load_config({**ENV, "BOT_PERSONA": "none"}).persona == ""
+    assert load_config(ENV).persona == "" and load_config({**ENV, "BOT_PERSONA": "A cook."}).persona == "A cook."
     for persona in ("A {polite} robot.", ""):
         llm = FakeLLM(say("ok"))
         await Agent(llm, Stack().toolbox(), ZoneInfo("UTC"), persona).run(Conversation(), "hi", [], FakeUI())
