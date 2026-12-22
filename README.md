@@ -87,7 +87,9 @@ Every variable also accepts a `_FILE` suffix pointing to a file (Docker secrets)
 ## Safety
 
 - **Confirmations are enforced by the code, not by the model.** The model never sees the MCP's `confirm` parameter.
-  Every tool that has one needs a click, as do password resets and any `stack_raw_api` call other than GET.
+  Every tool that has one needs a click (for `stack_raw_api`, only the calls other than GET).
+- **Tools are discovered, not hardcoded.** The bot asks the MCP server for its tools and instructions on every message, so new
+  tools and instances work without changing the bot. A new destructive tool must have a `confirm` parameter to be guarded.
 - **Everything else runs without asking**: adding media, starting searches, pausing torrents, editing settings
   covered by a dedicated tool...
 - **Credentials** in `stack_raw_api` responses are masked before they reach the model. Requests that contain the

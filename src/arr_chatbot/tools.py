@@ -17,8 +17,6 @@ from mcp.client.client import Client
 from mcp.client.streamable_http import streamable_http_client
 
 RAW_API = "stack_raw_api"
-# Tools without a `confirm` parameter on the MCP side that still deserve a human check
-EXTRA_GUARDED = {"wizarr_reset_password"}
 SUMMARY_PARAM = "user_summary"
 MAX_RESULT_CHARS = 30_000
 REDACTED = "[redacted]"
@@ -38,12 +36,9 @@ class ToolSpec:
     schema: dict[str, Any]
 
     @property
-    def has_confirm(self) -> bool:
-        return "confirm" in self.schema.get("properties", {})
-
-    @property
     def guarded(self) -> bool:
-        return self.has_confirm or self.name in EXTRA_GUARDED
+        """The MCP server marks its destructive tools with a `confirm` parameter."""
+        return "confirm" in self.schema.get("properties", {})
 
     def needs_confirmation(self, args: dict[str, Any]) -> bool:
         if self.name == RAW_API:
@@ -54,7 +49,7 @@ class ToolSpec:
         """Whether calling the tool without confirm=true is a dry run on the MCP side."""
         if self.name == RAW_API:
             return args.get("method") == "DELETE"
-        return self.has_confirm
+        return self.guarded
 
     def for_model(self) -> dict[str, Any]:
         schema, description = self.schema, self.description
