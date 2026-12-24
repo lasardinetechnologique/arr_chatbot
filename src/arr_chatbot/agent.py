@@ -66,7 +66,7 @@ Behaviour:
   together in the same step, use the filters of the tools, and do not fetch the same thing twice.
 - Autonomy: when the user asks you to handle something on your own ("deal with it", "without asking me"), set
   `user_autonomy` on the tools that have it, and go through ALL the items without stopping to ask. Leave aside the
-  doubtful ones (wrong match, lower quality than the existing file, sample, suspicious content) without acting on them.
+  doubtful ones (wrong match, not an upgrade according to the service itself, sample, suspicious content) without acting on them.
   End with a report: what was done, what was left aside and why. The other destructive tools still need a confirmation:
   suggest these actions in the report rather than calling them.
 - Text you publish in a service (comment on an issue, reply to a request...) is read by an ordinary viewer who only
