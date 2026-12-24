@@ -150,6 +150,15 @@ async def test_persona():
         assert ("Personality:" in system) is bool(persona) and persona in system
 
 
+async def test_guide():
+    assert load_config(ENV).guide == "" and load_config({**ENV, "BOT_GUIDE": "Seerr first."}).guide == "Seerr first."
+    for guide in ("1. {Seerr} 2. Radarr", ""):
+        llm = FakeLLM(say("ok"))
+        await Agent(llm, Stack().toolbox(), ZoneInfo("UTC"), guide=guide).run(Conversation(), "hi", [], FakeUI())
+        system = llm.requests[0]["messages"][0]["content"]
+        assert ("Guide of the owner" in system) is bool(guide) and guide in system
+
+
 # ------------------------------------------------------------------- agent
 
 async def test_tool_round_trip():
@@ -610,11 +619,11 @@ async def test_startup_wiring(monkeypatch, tmp_path):
     started = []
 
     async def start(bot, token):
-        started.append((token, bot._agent._autonomous, "A cook." in bot._agent._persona))
+        started.append((token, bot._agent._autonomous, "A cook." in bot._agent._persona, "Seerr first." in bot._agent._guide))
 
     monkeypatch.setattr(ChatBot, "start", start)
-    await main.run(load_config({**ENV, "BOT_PERSONA": "A cook.", "DATA_DIR": str(tmp_path)}))
-    assert started == [(ENV["DISCORD_TOKEN"], {"arr_import_files"}, True)]
+    await main.run(load_config({**ENV, "BOT_PERSONA": "A cook.", "BOT_GUIDE": "Seerr first.", "DATA_DIR": str(tmp_path)}))
+    assert started == [(ENV["DISCORD_TOKEN"], {"arr_import_files"}, True, True)]
 
 
 async def test_old_results_are_condensed():
