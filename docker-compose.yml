@@ -19,7 +19,6 @@ services:
       OPENROUTER_MODEL: ${OPENROUTER_MODEL:-mistralai/mistral-5-nano}
       OPENROUTER_REASONING_EFFORT: ${OPENROUTER_REASONING_EFFORT:-high}
       BOT_PERSONA: ${BOT_PERSONA:-}
-      BOT_GUIDE: ${BOT_GUIDE:-}
       AUTONOMOUS_TOOLS: ${AUTONOMOUS_TOOLS:-arr_import_files}
       MCP_URL: ${MCP_URL:-http://plex-stack-mcp:8765/mcp}
       MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:?}

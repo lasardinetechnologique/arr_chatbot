@@ -16,8 +16,6 @@ Discord channel <-> arr_chatbot --> OpenRouter (Mistral 5 Nano, high reasoning e
 - Each message in the channel opens a **thread**, and each thread is a separate conversation. Continue in the thread.
 - It answers **in the language you write in**.
 - You can give it a personality with `BOT_PERSONA`. It only changes the tone, never what the bot does.
-- `BOT_GUIDE` tells it which means to prefer, in your own words: "Adding a movie: 1. Seerr request 2. Radarr directly". It
-  falls back to the next one if the first is unavailable, and an explicit request in the chat still wins.
 - Before a destructive action, the bot explains in plain words what is wrong, what the action changes and what it thinks of it, with ✅ / ❌ buttons, and 🔍
   for the full details. Raw JSON is never shown. Several actions of the same kind
   are confirmed together. Anyone in the channel can answer.
@@ -92,7 +90,6 @@ after tests pass, `staging` for the latest build of `main`, and one tag per comm
 | `OPENROUTER_MODEL` | `mistralai/mistral-5-nano` | Any OpenRouter model with tool calling and reasoning |
 | `OPENROUTER_REASONING_EFFORT` | `high` | `low`, `high` or `max` |
 | `BOT_PERSONA` | empty | Free-text personality (`BOT_PERSONA_FILE` for a long one). Empty: neutral tone |
-| `BOT_GUIDE` | empty | Free-text order of preference of the means to use (`BOT_GUIDE_FILE` for a long one). It is a guide for the model, not a lock |
 | `AUTONOMOUS_TOOLS` | `arr_import_files` | Comma-separated tools that may skip the confirmation when you ask the bot to work on its own. `none`: always ask |
 | `DATA_DIR` | `/data` | Where active follow-ups are saved. Not writable: they are lost on restart |
 | `TZ` | `UTC` | Used for "today", "this week"... |

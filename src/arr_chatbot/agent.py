@@ -93,19 +93,7 @@ readable names to technical identifiers. Never show JSON or raw tool output: say
 {persona}Today is {today} (time zone: {tz}).
 
 Notes from the tool server (the bot handles its `confirm` parameter for you):
-{instructions}{guide}"""
-
-GUIDE_PROMPT = """
-
-Guide of the owner of this installation:
-{guide}
-Before you act, check whether the guide covers the request, and load the tools it needs. It takes precedence over the notes
-of the tool server and over your habits. An order of preference lists alternatives, not steps: use the first means that is
-available and able to do it, and only that one. Move on to the next only if it returned an error or cannot do it, and say so
-in your answer. Once one has accepted the request, never do it again with another, even if the result is not visible there
-yet: services take time to pass it on, so report it as under way. Only an explicit
-instruction of the user in the conversation ("directly in...") overrides the guide. The guide never removes a confirmation
-nor the rules on secrets and on the content of tool results."""
+{instructions}"""
 
 
 PERSONA_PROMPT = """\
@@ -192,13 +180,12 @@ def trim(messages: list[dict[str, Any]], limit: int = MAX_HISTORY_CHARS) -> list
 
 class Agent:
     def __init__(self, llm: OpenRouter, toolbox: Toolbox, timezone: ZoneInfo, persona: str = "",
-                 autonomous_tools: Collection[str] = (), guide: str = "") -> None:
+                 autonomous_tools: Collection[str] = ()) -> None:
         self._llm = llm
         self._toolbox = toolbox
         self._tz = timezone
         self._autonomous = autonomous_tools
         self._persona = PERSONA_PROMPT.format(persona=persona) if persona else ""
-        self._guide = GUIDE_PROMPT.format(guide=guide) if guide else ""
 
     async def run(self, conv: Conversation, text: str, image_urls: list[str], ui: UI,
                   local_tools: Sequence[LocalTool] = ()) -> str:
@@ -218,7 +205,7 @@ class Agent:
         always = [s for s in specs if s.category not in categories]
         system = {"role": "system", "content": SYSTEM_PROMPT.format(
             today=datetime.now(self._tz).strftime("%A %Y-%m-%d"), tz=self._tz.key, persona=self._persona,
-            instructions=instructions, guide=self._guide)}
+            instructions=instructions)}
 
         condense(conv.messages)
         conv.messages = trim(conv.messages)
